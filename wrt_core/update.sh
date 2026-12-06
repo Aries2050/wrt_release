@@ -103,6 +103,8 @@ stage_pre_install_source_fixes() {
     # ⭐ 本地定制：feeds 覆盖 core 补丁时同步 ovpn-dco 补丁（见 modules/local_fixes.sh）
     sync_ovpn_dco_patches
     fix_default_set
+    # ⭐ 本地定制：本地独有的 uci-defaults（993 开机脚本 / 995 未启用服务不自动运行）
+    install_local_uci_defaults
     fix_miniupnpd
     update_golang
     change_dnsmasq2full
