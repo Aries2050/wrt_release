@@ -19,6 +19,9 @@ deconfig/*.bak
 test.sh
 domain_rule.json
 01-install.sh
+repo_flag
+config_flag
+action_build/
 reality_server.json
 xray-client.json
 xray-server.json
@@ -32,5 +35,8 @@ wrt_core/deconfig/test.config
 .env
 .taskmaster/
 .sisyphus/
+# ⭐ 本地定制：本地文档仅本地保留，不入库/不上传（2026-09-16）
+docs/
 AGENTS.md
+.github/copilot-instructions.md
 .omo/

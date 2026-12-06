@@ -1,0 +1,402 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt init script for 5G cell monitoring with debug logging
+
+START=99
+STOP=10
+
+# ===================== 配置 =====================
+BASE_URL="http://192.168.66.1:6677"
+PASSWORD="admin"
+CHECK_INTERVAL=5
+RSRP_THRESHOLD=-120
+TECHNOLOGY="NR"
+PCI_1=209
+PCI_2=235
+DEFAULT_ARFCN=633984
+SWITCH_BACK_DELAY=30       # 209信号弱切到235成功后，间隔n秒尝试切回209（可自定义）
+
+PID_FILE="/var/run/cell_monitor.pid"
+LOG_FILE="/var/log/cell_monitor.log"
+PERSIST_DIR="/mnt/mmcblk0p27/cell_monitor_debug"
+DEBUG_DIR="/mnt/mmcblk0p27/cell_monitor_debug/switches"
+
+LAST_TIMED_SWITCH_HOUR=-1
+FAIL_COUNT=0          # 连续锁定失败次数
+MAX_FAILS=3           # 触发解锁的阈值
+
+# ===================== 函数 =====================
+log() {
+    local msg="$1"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $msg" >> "$LOG_FILE"
+    local lines
+    lines=$(wc -l < "$LOG_FILE" 2>/dev/null || echo "0")
+    [ "$lines" -gt 200 ] && tail -n 200 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+}
+
+persist_log() {
+    local msg="$1"
+    local date_str=$(date '+%Y-%m-%d')
+    local persist_file="${PERSIST_DIR}/${date_str}.log"
+    mkdir -p "$PERSIST_DIR" 2>/dev/null
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $msg" >> "$persist_file"
+}
+
+# 写入切换调试日志
+write_switch_debug_log() {
+    local timestamp=$(date '+%Y%m%d_%H%M%S')
+    local debug_file="${DEBUG_DIR}/switch_${timestamp}.log"
+    mkdir -p "$DEBUG_DIR" 2>/dev/null
+    
+    echo "=== 弱信号切换调试日志 ===" > "$debug_file"
+    echo "切换时间: $(date '+%Y-%m-%d %H:%M:%S')" >> "$debug_file"
+    echo "当前PCI: ${CURRENT_PCI:-未知}" >> "$debug_file"
+    echo "当前RSRP: ${CURRENT_RSRP:-未知} dBm" >> "$debug_file"
+    echo "RSRP阈值: ${RSRP_THRESHOLD} dBm" >> "$debug_file"
+    echo "目标PCI: 根据当前PCI决定" >> "$debug_file"
+    echo "" >> "$debug_file"
+    echo "=== 最新50行系统日志 ===" >> "$debug_file"
+    tail -n 50 "$LOG_FILE" >> "$debug_file" 2>/dev/null
+    echo "" >> "$debug_file"
+    echo "=== 持久化日志记录 ===" >> "$debug_file"
+    local date_str=$(date '+%Y-%m-%d')
+    local persist_file="${PERSIST_DIR}/${date_str}.log"
+    if [ -f "$persist_file" ]; then
+        tail -n 20 "$persist_file" >> "$debug_file" 2>/dev/null
+    else
+        echo "持久化日志文件不存在" >> "$debug_file"
+    fi
+    
+    log "切换调试日志已写入: $debug_file"
+}
+
+login() {
+    local resp token
+    resp=$(curl -s -X POST "$BASE_URL/api/auth/login" -H 'Content-Type: application/json' -d "{\"password\":\"$PASSWORD\"}")
+    token=$(echo "$resp" | jq -r '.token // empty')
+    [ -z "$token" ] && log "登录失败: $resp" && return 1
+    echo "$token"
+    return 0
+}
+
+get_current_band() {
+    local token="$1"
+    curl -s -X GET "$BASE_URL/api/current_band" -H "Authorization: Bearer $token" -H 'Content-Type: application/json'
+}
+
+get_cells_list() {
+    local token="$1"
+    curl -s -X GET "$BASE_URL/api/cells" -H "Authorization: Bearer $token" -H 'Content-Type: application/json'
+}
+
+unlock_cell() {
+    local token="$1"
+    local resp
+    resp=$(curl -s -X POST "$BASE_URL/api/unlock_cell" -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{}')
+    local success=$(echo "$resp" | jq -r '.Data.success // false')
+    if [ "$success" = "true" ]; then
+        log "解锁小区成功"
+        persist_log "解锁小区成功"
+        return 0
+    else
+        log "解锁小区失败: $resp"
+        return 1
+    fi
+}
+
+# 记录解锁后连接的基站信息及可用小区列表
+record_unlocked_cell() {
+    local token="$1"
+    sleep 5   # 等待设备重新连接网络
+    # 记录当前连接的基站
+    local json=$(get_current_band "$token")
+    local network_type=$(echo "$json" | jq -r '.Data.network_type // empty')
+    local band=$(echo "$json" | jq -r '.Data.band // empty')
+    local pci=$(echo "$json" | jq -r '.Data.pci // empty')
+    local rsrp=$(echo "$json" | jq -r '.Data.rsrp // empty')
+    persist_log "解锁后当前基站 - 类型: $network_type, 频段: $band, PCI: $pci, RSRP: $rsrp dBm"
+    log "解锁后当前基站 - 类型: $network_type, 频段: $band, PCI: $pci, RSRP: $rsrp dBm"
+
+    # 获取并记录可用小区列表
+    sleep 2
+    local cells_json=$(get_cells_list "$token")
+    local cells_count=$(echo "$cells_json" | jq '.Data | length')
+    if [ "$cells_count" -gt 0 ]; then
+        persist_log "可用小区列表 (共 $cells_count 个):"
+        echo "$cells_json" | jq -r '.Data[] | "  PCI: \(.pci), 频段: \(.band), RSRP: \(.rsrp) dBm, 服务小区: \(.isServing)"' | while read line; do
+            persist_log "$line"
+        done
+    else
+        persist_log "无法获取可用小区列表或列表为空"
+    fi
+}
+
+# 处理锁定失败：增加计数，若达到阈值则解锁并记录
+handle_lock_failure() {
+    local token="$1"
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    log "锁定失败，连续失败次数: $FAIL_COUNT"
+    if [ $FAIL_COUNT -ge $MAX_FAILS ]; then
+        log "连续 ${MAX_FAILS} 次锁定失败，执行解锁操作"
+        unlock_cell "$token"
+        record_unlocked_cell "$token"
+        FAIL_COUNT=0   # 重置计数器
+    fi
+}
+
+# 锁定成功时重置计数器
+reset_fail_count() {
+    if [ $FAIL_COUNT -ne 0 ]; then
+        log "锁定成功，重置连续失败计数器"
+        FAIL_COUNT=0
+    fi
+}
+
+check_network() {
+    local token="$1"
+    local json network_type band pci rsrp is_poor
+    json=$(get_current_band "$token")
+    network_type=$(echo "$json" | jq -r '.Data.network_type // empty')
+    band=$(echo "$json" | jq -r '.Data.band // empty')
+    pci=$(echo "$json" | jq -r '.Data.pci // empty')
+    rsrp=$(echo "$json" | jq -r '.Data.rsrp // empty')
+
+    [ "$network_type" != "5G NR" ] && log "无效网络类型: $network_type" && return 1
+    case "$band" in [nN]*) ;; *) log "无效频段: $band"; return 1 ;; esac
+    [ -z "$pci" ] || [ "$pci" = "0" ] && log "无效 PCI: $pci" && return 1
+
+    CURRENT_PCI="$pci"
+    CURRENT_RSRP="$rsrp"   # 保存当前RSRP值供后续使用
+    
+    if [ -n "$rsrp" ] && [ "$rsrp" != "0.00" ] && [ "$rsrp" != "0" ]; then
+        # 使用 awk 进行浮点数比较，避免 jq 在某些环境下的行为异常
+        is_poor=$(awk -v rsrp="$rsrp" -v thr="$RSRP_THRESHOLD" 'BEGIN {print (rsrp < thr) ? "true" : "false"}')
+        if [ "$is_poor" = "true" ]; then
+            log "RSRP 过低 ($rsrp dBm < $RSRP_THRESHOLD)"
+            return 1
+        else
+            log "网络正常 - 频段: $band, PCI: $pci, RSRP: $rsrp dBm"
+            return 0
+        fi
+    else
+        log "RSRP 值无效"
+        return 1
+    fi
+}
+
+lock_cell() {
+    local token="$1" pci="$2"
+    local resp=$(curl -s -X POST "$BASE_URL/api/lock_cell" -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d "{\"technology\":\"$TECHNOLOGY\",\"arfcn\":\"$DEFAULT_ARFCN\",\"pci\":\"$pci\"}")
+    local success=$(echo "$resp" | jq -r '.Data.success // false')
+    if [ "$success" != "true" ]; then
+        log "锁定小区失败 (PCI=$pci): $resp"
+        return 1
+    fi
+    log "锁定请求成功: PCI=$pci"
+    return 0
+}
+
+wait_for_lock() {
+    local token="$1" target_pci="$2" max_attempts=3 interval=5 attempt=1
+    while [ $attempt -le $max_attempts ]; do
+        log "验证锁定 PCI $target_pci，第 $attempt 次尝试..."
+        local json=$(get_current_band "$token")
+        local network_type=$(echo "$json" | jq -r '.Data.network_type // empty')
+        local band=$(echo "$json" | jq -r '.Data.band // empty')
+        local pci=$(echo "$json" | jq -r '.Data.pci // empty')
+        if [ "$network_type" = "5G NR" ] && [ -n "$band" ] && [ "$band" != "B0" ]; then
+            case "$band" in
+                [nN]*)
+                    if [ "$pci" = "$target_pci" ]; then
+                        log "验证成功：已锁定到 PCI $target_pci"
+                        persist_log "成功锁定到 PCI $target_pci (频段 $band)"
+                        return 0
+                    else
+                        log "当前 PCI=$pci，不等于目标 $target_pci"
+                    fi
+                    ;;
+                *) log "频段无效: $band" ;;
+            esac
+        else
+            log "当前网络无效: $network_type, 频段 $band, PCI $pci"
+        fi
+        sleep $interval
+        attempt=$((attempt+1))
+    done
+    log "验证失败：未锁定到 PCI $target_pci"
+    persist_log "验证失败：未能锁定到 PCI $target_pci"
+    return 1
+}
+
+do_switch() {
+    local token="$1" target_pci="" fallback_pci=""
+    local weak_signal_info=""
+    
+    # 构建弱信号信息
+    if [ -n "$CURRENT_RSRP" ] && [ "$CURRENT_RSRP" != "0.00" ] && [ "$CURRENT_RSRP" != "0" ]; then
+        weak_signal_info=" (当前信号: ${CURRENT_RSRP}dBm，阈值: ${RSRP_THRESHOLD}dBm)"
+    fi
+    
+    if [ -z "$CURRENT_PCI" ] || [ "$CURRENT_PCI" = "0" ]; then
+        target_pci="$PCI_1"; fallback_pci="$PCI_2"
+    elif [ "$CURRENT_PCI" = "$PCI_1" ]; then
+        target_pci="$PCI_2"; fallback_pci="$PCI_1"
+    elif [ "$CURRENT_PCI" = "$PCI_2" ]; then
+        target_pci="$PCI_1"; fallback_pci="$PCI_2"
+    else
+        target_pci="$PCI_1"; fallback_pci="$PCI_2"
+    fi
+    
+    # 写入调试日志
+    write_switch_debug_log
+    
+    log "触发弱信号切换: 从 PCI ${CURRENT_PCI:-未知} 切换到 $target_pci$weak_signal_info"
+    persist_log "触发弱信号切换: 从 PCI ${CURRENT_PCI:-未知} 切换到 $target_pci$weak_signal_info"
+
+    # 尝试锁定目标
+    if lock_cell "$token" "$target_pci"; then
+        if wait_for_lock "$token" "$target_pci"; then
+            reset_fail_count
+            log "成功切换到 $target_pci"
+            persist_log "成功切换到 $target_pci"
+            CURRENT_PCI="$target_pci"
+            return 0
+        else
+            handle_lock_failure "$token"
+        fi
+    else
+        handle_lock_failure "$token"
+    fi
+
+    # 尝试备选
+    log "切换到 $target_pci 失败，尝试备选 $fallback_pci"
+    persist_log "切换到 $target_pci 失败，尝试备选 $fallback_pci"
+    if lock_cell "$token" "$fallback_pci"; then
+        if wait_for_lock "$token" "$fallback_pci"; then
+            reset_fail_count
+            log "成功切换到备选 $fallback_pci"
+            persist_log "成功切换到备选 $fallback_pci"
+            CURRENT_PCI="$fallback_pci"
+            return 0
+        else
+            handle_lock_failure "$token"
+        fi
+    else
+        handle_lock_failure "$token"
+    fi
+
+    log "所有切换尝试均失败"
+    persist_log "所有切换尝试均失败"
+    return 1
+}
+
+# 每小时切换到209
+timed_switch_to_209() {
+    local token="$1"
+    local current_hour=$(date +%H)
+    [ "$LAST_TIMED_SWITCH_HOUR" = "$current_hour" ] && return
+
+    # 获取当前 PCI
+    local json=$(get_current_band "$token")
+    local current_pci=$(echo "$json" | jq -r '.Data.pci // empty')
+    if [ "$current_pci" = "$PCI_1" ]; then
+        log "每小时任务：当前 PCI 已是 $PCI_1，无需切换"
+        persist_log "每小时任务：当前 PCI 已是 $PCI_1，无需切换"
+        LAST_TIMED_SWITCH_HOUR="$current_hour"
+        return
+    fi
+
+    log "每小时任务触发：尝试切换到 $PCI_1 (当前 PCI=$current_pci)"
+    persist_log "每小时任务触发：尝试切换到 $PCI_1 (当前 PCI=$current_pci)"
+
+    if lock_cell "$token" "$PCI_1"; then
+        if wait_for_lock "$token" "$PCI_1"; then
+            reset_fail_count
+            log "每小时切换成功：已锁定到 $PCI_1"
+            persist_log "每小时切换成功：已锁定到 $PCI_1"
+            LAST_TIMED_SWITCH_HOUR="$current_hour"
+            return
+        else
+            handle_lock_failure "$token"
+        fi
+    else
+        handle_lock_failure "$token"
+    fi
+
+    # 备选方案
+    log "每小时切换到 $PCI_1 失败，尝试切换到 $PCI_2"
+    persist_log "每小时切换到 $PCI_1 失败，尝试切换到 $PCI_2"
+    if lock_cell "$token" "$PCI_2"; then
+        if wait_for_lock "$token" "$PCI_2"; then
+            reset_fail_count
+            log "每小时切换到 $PCI_2 成功"
+            persist_log "每小时切换到 $PCI_2 成功"
+        else
+            handle_lock_failure "$token"
+        fi
+    else
+        handle_lock_failure "$token"
+    fi
+
+    LAST_TIMED_SWITCH_HOUR="$current_hour"
+}
+
+monitor() {
+    log "小区监控服务启动"
+    persist_log "=== 小区监控服务启动 ==="
+    while true; do
+        TOKEN=$(login)
+        if [ -z "$TOKEN" ]; then
+            sleep "$CHECK_INTERVAL"
+            continue
+        fi
+        timed_switch_to_209 "$TOKEN"
+        if ! check_network "$TOKEN"; then
+            WEAK_PCI="$CURRENT_PCI"
+            if do_switch "$TOKEN"; then
+                # 209 信号弱 → 已先切到 235；成功后间隔 n 秒再尝试切回 209
+                if [ "$WEAK_PCI" = "$PCI_1" ] && [ "$CURRENT_PCI" != "$PCI_1" ]; then
+                    log "PCI $PCI_1 弱信号 → 已切到 $CURRENT_PCI，${SWITCH_BACK_DELAY} 秒后尝试切回 $PCI_1"
+                    persist_log "PCI $PCI_1 弱信号 → 已切到 $CURRENT_PCI，${SWITCH_BACK_DELAY} 秒后尝试切回 $PCI_1"
+                    sleep "$SWITCH_BACK_DELAY"
+                    do_switch "$TOKEN"
+                fi
+            fi
+        fi
+        sleep "$CHECK_INTERVAL"
+    done
+}
+
+# ===================== OpenWrt 标准接口 =====================
+start() {
+    if [ -f "$PID_FILE" ] && kill -0 $(cat "$PID_FILE") 2>/dev/null; then
+        echo "服务已在运行 (PID: $(cat $PID_FILE))"
+        return 1
+    fi
+    echo "启动小区监控服务..."
+    ( monitor ) &
+    echo $! > "$PID_FILE"
+    echo "服务已启动，PID: $(cat $PID_FILE)"
+}
+
+stop() {
+    if [ ! -f "$PID_FILE" ]; then
+        echo "未找到 PID 文件，服务可能未运行"
+        return 1
+    fi
+    local pid=$(cat "$PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "停止小区监控服务 (PID: $pid)..."
+        kill "$pid"
+        rm -f "$PID_FILE"
+        echo "服务已停止"
+    else
+        echo "进程 $pid 不存在，清理 PID 文件"
+        rm -f "$PID_FILE"
+    fi
+}
+
+restart() {
+    stop
+    sleep 1
+    start
+}

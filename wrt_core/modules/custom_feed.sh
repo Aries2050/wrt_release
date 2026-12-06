@@ -148,9 +148,15 @@ install_custom_feed() {
         return 1
     fi
 
-    if ! sync_repo_root_package_to_feed_dir "https://github.com/ZqinKing/luci-app-adguardhome.git" "" "$custom_feed_dir" "ZqinKing/luci-app-adguardhome" "luci-app-adguardhome" 1; then
+    # ⭐ 本地定制：luci-app-adguardhome 使用自有仓库 Aries2050/luci-app-adguardhome（单包仓库，master）
+    if ! sync_repo_root_package_to_feed_dir "https://github.com/Aries2050/luci-app-adguardhome.git" "master" "$custom_feed_dir" "Aries2050/luci-app-adguardhome" "luci-app-adguardhome"; then
         rm -rf "$custom_feed_dir"
         return 1
+    fi
+
+    # ⭐ 本地定制：rpcd 插件必须可执行（100755），否则 rpcd 无法加载、LuCI 报 "Object not found"。
+    if [ -d "$custom_feed_dir/luci-app-adguardhome/root/usr/libexec/rpcd" ]; then
+        chmod +x "$custom_feed_dir/luci-app-adguardhome"/root/usr/libexec/rpcd/*
     fi
 
     if ! sync_repo_root_package_to_feed_dir "https://github.com/adminchenyu/eMMC-Health.git" "main" "$custom_feed_dir" "adminchenyu/eMMC-Health" "luci-app-emmc-health"; then
@@ -177,7 +183,13 @@ install_custom_feed() {
         rm -rf "$custom_feed_dir"
         return 1
     fi
-
+    # ⭐ 本地定制：luci-app-oaf 与 appfilter 二进制包 ACL 文件冲突处理（APK 严格 ownership 检查）
+    if [ -d "$custom_feed_dir/open-app-filter" ]; then
+        if ! fix_oaf_appfilter_acl_conflict "$custom_feed_dir/open-app-filter"; then
+            rm -rf "$custom_feed_dir"
+            return 1
+        fi
+    fi
     register_local_feed_source "$custom_feed_dir" "$feeds_path"
 
     echo "正在更新 $custom_feed_name 本地 feed 索引..."
@@ -205,4 +217,19 @@ collect_missing_directories() {
             missing_dirs_ref+=("${base_dir#$BUILD_DIR/}/$dir_name")
         fi
     done
+}
+
+# ═══════════════════════════════════════════════════════════
+# ⭐ 本地定制：APK 严格 ownership 下的包文件冲突处理
+# ═══════════════════════════════════════════════════════════
+fix_oaf_appfilter_acl_conflict() {
+    local package_dir="$1"
+    local makefile_path="$package_dir/Makefile"
+
+    if [ -f "$makefile_path" ] && grep -q "luci-app-oaf.json" "$makefile_path"; then
+        sed -i '/luci-app\.oaf\.json/d' "$makefile_path"
+        rm -f "$package_dir/files/luci-app-oaf.json"
+        echo "已处理 luci-app-oaf 与 appfilter 的 ACL 文件冲突（移除 appfilter 侧的 luci-app-oaf.json）。"
+    fi
+    return 0
 }

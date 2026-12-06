@@ -81,6 +81,7 @@ update_smartdns() {
 
     install -Dm644 "$BASE_PATH/patches/100-smartdns-optimize.patch" "$SMARTDNS_DIR/patches/100-smartdns-optimize.patch"
     sed -i '/define Build\/Compile\/smartdns-ui/,/endef/s/CC=\$(TARGET_CC)/CC="\$(TARGET_CC_NOCACHE)"/' "$SMARTDNS_DIR/Makefile"
+    # PKG_MIRROR_HASH 保持上游 git archive 的 hash（5ef82e...），不做替换
 
     echo "正在更新 luci-app-smartdns..."
     rm -rf "$LUCI_APP_SMARTDNS_DIR"
@@ -171,6 +172,12 @@ _sync_luci_lib_docker() {
 }
 
 update_dockerman() {
+    # ⭐ 本地定制：已停用（2026-08-14）——改用 immortalwrt 官方 ucode 版 dockerman。
+    # lisaac 版依赖 luci-lib-docker（PKG_VERSION:=v0.3.4 带 v 前缀），APK 打包版本号无效导致构建失败；
+    # 官方版不依赖 luci-lib-docker，且 docker.sh 的 dockerman nftables 补丁对官方版自动 no-op。
+    # 保留函数体便于回退；update.sh 已不再调用本函数。
+    return 0
+
     local path="$BUILD_DIR/feeds/luci/applications/luci-app-dockerman"
     local repo_url="https://github.com/lisaac/luci-app-dockerman.git"
 
@@ -243,4 +250,31 @@ fix_miniupnpd() {
 
         install -Dm644 "$BASE_PATH/patches/$patch_file" "$miniupnpd_dir/patches/$patch_file"
     fi
+}
+
+
+# ⭐ 本地定制：禁用 qca-nss-ecm 的 RAWIP 前端联动（ipq60xx 无 NSS rmnet 提供者）。
+# 上游 qca-nss-ecm 以 `CONFIG_PACKAGE_kmod-qmi_wwan_q` 非空（=y/=m）为开关启用
+# ECM_INTERFACE_RAWIP_ENABLE=y，modpost 需要 NSS rmnet 的 nss_rmnet_rx_get_ifnum；
+# 提供该符号的 rmnet-nss（QModem driver/nss）仅支持 TARGET_qualcommax_ipq807x||ipq50xx，
+# ipq60xx 无线程式提供者 → ECM 编译必败（ERROR: modpost: "nss_rmnet_rx_get_ifnum" [ecm.ko] undefined）。
+# Quectel QMI 驱动（kmod-qmi_wwan_q）仍可 =y 内置，走标准 QMI/AT 路径，不受影响。
+disable_qca_nss_ecm_rawip() {
+    local ecm_makefile="$BUILD_DIR/package/qca-nss/qca-nss-ecm/Makefile"
+
+    if [ ! -f "$ecm_makefile" ]; then
+        echo "qca-nss-ecm Makefile 不存在（$ecm_makefile），跳过 RAWIP 禁用。"
+        return 0
+    fi
+    if ! grep -q 'ECM_INTERFACE_RAWIP_ENABLE' "$ecm_makefile"; then
+        echo "qca-nss-ecm 已无 RAWIP 联动（幂等跳过）。"
+        return 0
+    fi
+    # 删除 ifneq(…kmod-qmi_wwan_q…) + ECM_MAKE_OPTS …RAWIP… + endif 整个块
+    sed -i '/^ifneq (\$(CONFIG_PACKAGE_kmod-qmi_wwan_q),)$/,/^endif$/d' "$ecm_makefile"
+    if grep -q 'ECM_INTERFACE_RAWIP_ENABLE' "$ecm_makefile"; then
+        echo "错误：qca-nss-ecm RAWIP 联动块删除失败" >&2
+        return 1
+    fi
+    echo "已禁用 qca-nss-ecm 的 RAWIP 前端联动（ipq60xx 无 rmnet 提供者）。"
 }

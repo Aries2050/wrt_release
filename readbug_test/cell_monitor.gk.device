@@ -1,0 +1,2594 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt init script for 5G cell monitoring with debug logging
+
+START=99
+STOP=10
+
+# ===================== 配置 =====================
+BASE_URL="http://192.168.66.1:6677"
+PASSWORD="admin"
+CHECK_INTERVAL=5
+RECONFIRM_INTERVAL=5   # 检测到弱信号后等待秒数，再次检测确认
+RSRP_THRESHOLD=-120
+
+# ★ 哨兵值防护（2026-09-13 修复）
+# 模组测量无效时，SPENGMD 上报原始整数 -13999（÷100 = -139.99）与 -999（÷100 = -9.99）。
+# 若直接与 RSRP_THRESHOLD 比较，-139.99 < -120 会误判为「弱信号」，
+# 导致信号良好（实测 -79~-89dBm）时疯狂切换小区（历史故障：单日 28 次）。
+RSRP_SENTINEL="-139.99"    # 精确匹配的「测量无效」标记
+RSRP_INVALID_FLOOR=-140    # 兜底：<= 此值一律视为无效（注意用 <=，-140.00 也算）
+INVALID_MAX_RETRY=3        # 连续 N 次取不到有效数据才判定失联
+
+# ★ 哨兵值 + 连通性双证据判定（2026-09-18 新增）
+# 现象：模组测量失败时只报哨兵值，无法区分「信号真的差」与「模组自身测量异常」。
+# 策略：连续 N 次哨兵值后，主动探测公网连通性——
+#   · 仍能连通 → 仅模组测量无效，网络好着，继续观察（不切换）
+#   · 无法连通 → 断网/弱信号坐实，立即切换小区
+SENTINEL_CHECK_N=3         # 连续 N 次哨兵值后触发连通性测试
+CONN_TEST_TIMEOUT=2        # 单次探测超时（秒）
+CONN_PING_TARGETS="223.5.5.5 119.29.29.29"   # ICMP 目标（快，优先）
+CONN_HTTP_TARGETS="http://223.5.5.5 http://www.qq.com"  # TCP 兜底（ICMP 被封时）
+
+# ===================== AT 备用通道（2026-09-13 新增） =====================
+# 命令集源自 UDX710-TOOLS（github.com/LeoChen-CoreMind/UDX710-TOOLS，GPL-3.0）
+#   src/handlers/handlers.c  handle_get_current_band
+#   src/system/advanced.c    handle_lock_cell / handle_unlock_cell
+# 用途：HTTP API 不可用（Web 服务崩溃/重启/异常）时的兜底取数与锁定通道
+AT_ENABLE=1                # 1=启用 AT 通道；0=停用
+AT_PORT="/dev/ttyUSB0"     # ★ 严禁改成 ttyUSB4：该口读写会导致 WAN 网卡下线
+AT_CAPTURE_SEC=1           # 单条命令捕获时长（秒）
+
+# 通道优先级（2026-09-13）：默认主用 AT 直连，HTTP 仅作兜底
+#   AT   = 先试 AT 直连 → 失败转 HTTP
+#   HTTP = 先试 Web API → 失败转 AT
+# 无端采用 AT 的理由：不依赖模组 Web 服务；HTTP 仅作兼容保底
+SIGNAL_SOURCE="AT"        # 取数优先级
+LOCK_SOURCE="AT"          # 锁定/解锁优先级
+HTTP_ENABLE=0              # 1=允许使用 HTTP 通道（作主或兜底）；0=完全禁用 HTTP
+
+# ===================== QModem 兼容（2026-09-22 新增） =====================
+# 背景：qmodem 与本脚本共用同一个 AT 串口（qmodem.<section>.at_port），
+#       而 qmodem 的 at() 调 tom_modem 时**不带超时**，并发轮询时可能堆积僵死进程占死串口。
+# 目标：共串口共存而互不干扰：
+#   1) AT 发送优先走 qmodem 自己的通道：tom_modem -u（经 at-daemon 串行化，且必带 -t 超时）
+#      → 退化为 tom_modem 直连（同样带 -t）→ 最后才回退旧版裸写串口；
+#   2) config_section / at_port / 数据网卡 一律从 qmodem uci 动态解析，不再硬编码；
+#   3) 锁定/解锁序列会关射频，qmodem 随后必然重拨：静默期内暂停 WAN 故障转移判定，
+#      避免把 qmodem 的正常重拨误判为断网而切备线；
+#   4) 静默期后仍无网时，先请 qmodem 重拨（modem_redial），而不是本脚本自行 ifup/ifdown；
+#   5) 若 qmodem 侧启用了 lockcell_boot_hook（开机也会下发锁定 AT），日志给出冲突提示。
+QMODEM_COMPAT=1              # 1=启用 qmodem 兼容通道；0=旧行为（直接裸写串口）
+QMODEM_SECTION=""            # 空=自动解析（优先取 network 与 $MAIN_WAN_IFACE 相同的 modem-device 段）
+QMODEM_SERVICE="qmodem"      # qmodem 的 ubus 服务名
+QMODEM_AT_TIMEOUT=3          # AT 超时（秒）——★ 必带：防 qmodem 侧僵死进程占口
+QMODEM_USE_AT_DAEMON=1       # 1=优先 at-daemon（经 ubus 直调 sendat，与 qmodem 串行化）
+# ★ 2026-09-22 改造：首选通道改为 `ubus call at-daemon sendat`（而非 tom_modem -u）
+#   理由（实测）：
+#     · 返回**结构化** JSON（status/response/end_flag_matched/response_time_ms），
+#       不再需要从文本里猜“是否成功”；
+#     · **自带 timeout 参数**，杜绝无超时的僵死进程堆积（曾累积 350 个 rpcd 进程堵塞 ubus）；
+#     · 由 at-daemon 统一仲裁串口，与 QModem / 其他 AT 消费者天然互斥；
+#     · 实测响应时间 **4ms**（tom_modem 为 10ms+ 且需解析文本）。
+#   降级链：at-daemon sendat → tom_modem -u → tom_modem 直连 → 裸写串口
+QMODEM_AT_DAEMON_TIMEOUT=5   # at-daemon sendat 的超时（秒，传给其 timeout 字段）
+QMODEM_QUIET_AFTER_LOCK=30   # 锁定/解锁后的静默期（秒）：暂停 WAN 判定，等 qmodem 重拨
+
+# 展锐私有命令：读取服务小区
+AT_CMD_5G_SERVING="AT+SPENGMD=0,14,1"
+AT_CMD_4G_SERVING="AT+SPENGMD=0,6,0"
+
+# 小区锁定序列（Spreading 私有 SPFORCEFRQ / SFUN）
+AT_SPFORCEFRQ_5G=16        # 5G 对应的 band 参数
+AT_SPFORCEFRQ_4G=12        # 4G 对应的 band 参数
+AT_LOCK_SETTLE=1           # 锁定序列每步间隔（上游用 300ms，busybox sleep 最小 1s）
+
+# 回切策略（2026-09-13 已禁用）：
+#   >0 = PCI_1 弱信号被切走后，间隔 N 秒自动尝试切回 PCI_1
+#   =0 = ★ 禁用该机制（当前值）—— 切走后不再自动回切，由下一轮常规轮询自行判断
+#        禁用原因：回切往往在信号尚未恢复时就把 PCI_1 抢回，形成来回抖动
+SWITCH_BACK_DELAY=0
+
+# ★ 模组掉线处理（2026-09-18 新增）
+# 场景：USB 掉线 / 模组重启 / 固件卡死 → /dev/ttyUSB* 消失或 AT 无响应，6677 也不可达。
+# 策略：检测到掉线 → 进入「等待恢复」模式（不做无意义的切换尝试）→ 恢复后自动回归。
+CURL_OPTS="-s -m 5 --connect-timeout 2"  # ★ 所有 HTTP 调用必须带超时！
+                                          #   无超时时若模组把包 DROP，curl 会卡到 TCP 超时（2分钟+）
+OFFLINE_WAIT_INTERVAL=30                  # 掉线时的重试间隔（秒），比正常轮询慢
+AT_PROBE_TIMEOUT=2                        # 在线探测超时（秒）
+OFFLINE_RECOVER_STABLE=2                  # 连续 N 次探测成功才认定已稳定恢复
+
+# ★ WAN 故障转移（2026-09-18 新增）
+# 场景：模组掉线 或 网络连续不可用 → 切换到备线 USB 网卡（手机 USB 共享）
+# 部署前提（一次性 uci 配置）：
+#   network.wwan2 = dhcp / device usb1 / auto=0 / metric=0
+#   auto=0 ⇒ 平时不拉起，由本脚本按需 ifup/ifdown
+# ⚠️ 关键蹉坑：ifup wwan2 会抢走默认路由，而 ifdown 时 netifd **不会**自动还回主用路由，
+#    因此切回必须紧跟手工补路由（见 wan_to_main），否则会变成「无默认路由 = 断网」
+# ★ 2026-09-22：旧的 WAN_FAILOVER_ENABLE 已废弃，统一由下方 MOD_WAN_FAILOVER 控制
+MAIN_WAN_IFACE="usb0"        # 主用接口（5G 模组）
+MAIN_WAN_GW=""              # ★ 主用网关：运行时由 main_wan_gw() 向系统自取，此处留空即可
+
+# ===================== 功能模块开关（0=禁用，1=启用）=====================
+# ★ 2026-09-22 模块化：本脚本仍是单文件，但每个功能由下列开关独立控制。
+#   禁用某模块后，其代码路径完全不执行（不产生动作、不产生日志噪音）。
+MOD_SIGNAL_MONITOR=1     # 模块1：信号采集（读 RSRP/PCI/band 并写日志）
+MOD_PCI_SWITCH=1         # 模块2：PCI 切换（弱信号 / 数据不通 → 换小区）★ 核心
+MOD_PCI_SCAN=0           # 模块3：切换失败 → 解锁 → 扫描指定 ARFCN 择优锁定
+                         #   ✅ 已实测安全（2026-09-22）：使用 AT+QNWLOCK + AT+QENG="neighbourcell"
+                         #   → 全程不断 PDP（+CGACT: 1,1）、不断网、无需静默期
+                         #   ⚠ 默认 0：需显式开启（扫描+重锁定会短暂引起小区重选）
+                         #   ❌ 禁用命令（实测断网）：AT+QSCAN=1 / AT+SPENGMD=0,14,0 / AT+SPCELLMEAS=1
+MOD_WAN_FAILOVER=1       # 模块4：WAN 备线切换（主用修复无效时升级到备线）
+MOD_QMODEM_REDIAL=0      # 模块5：请求 qmodem 重拨
+                         #   ⚠ 默认 0：qmodem_network 已禁用 → modem_redial 是空调用
+
+# ★ 决策链参数（2026-09-22 新增）
+# 背景：原逻辑中 check_network 返回 0 的判据是"能读到有效 RSRP"，**不看数据能否通**。
+#       实测锁死在无业务的 PCI 上时，模组仍能报出该 PCI 的 RSRP → rc=0 → 脚本以为正常，
+#       而实际数据不通。本参数集把"数据面是否建立"引入决策。
+CONN_RECHECK_INTERVAL=30   # 数据连通性复核间隔（秒）—— 比 NET_CHECK_INTERVAL 更密
+MODULE_RECOVER_MAX=2       # 同一轮故障内，模组恢复动作最多尝试次数（超过则升级备线）
+PCI_SWITCH_COOLDOWN=300    # PCI 切换冷却（秒）—— 防 PCI 来回抖动
+BACKUP_GUARD=1             # 1=备线设备不存在时跳过切换（消除"激活失败→回滚"噪音）
+
+# 模组侧恢复参数（决策链层1 用）
+MODEM_ADB_SN="DORADO4CHC060514372"                    # 模组 ADB 序列号
+MODEM_CTX="cellular_460113801534370_context1"          # 模组 connman PDP 上下文
+MODEM_TETHER_GW="192.168.106.2"                        # 模组侧 usb0 网关（NAT 模式固定）
+                             # ★ 2026-09-22 新增：这是**唯一可靠**的 tether 健康判据目标。
+                             #   模组侧 connman 的 Powered/Tethering/监听:67 全部显示正常时，
+                             #   tether 仍可能静默失效（不响应 DHCP DISCOVER）→ 只能靠
+                             #   「路由器能否 ping 通此地址」来判断数据链路层真实状态。
+ROUTER_SELFHEAL=1            # 1=启用路由器侧自愈（接口配置缺失恢复 / udhcpc 重启）
+CONFIG_BACKUP="/root/uci-backup-20260922/network.pre-static"   # network 配置备份路径
+                             # （QModem 的 modem_dial.sh 会 uci delete network.1_1_4，故需备份兜底）
+MAIN_WAN_UCI="1_1_4"         # ★ 主用对应的 netifd 接口名（路由器侧自愈用）
+MAIN_WAN_UCI6="1_1_4v6"      # ★ 主用 IPv6 接口名
+BACKUP_WAN_IFACE="usb1"      # 备线接口（手机 USB 共享）
+BACKUP_WAN_UCI="wwan2"       # 备线对应的 netifd 接口名
+NET_CHECK_INTERVAL=60        # WAN 健康检查节拍（秒）
+NET_FAIL_N=3                 # 连续 N 次不通 → 切备线（3×60s = 3 分钟）
+MAIN_RECOVER_N=2             # 主用连续 N 次探测通 → 切回
+WAN_FAILOVER_COOLDOWN=180    # 切换冷却（秒），防抖
+MAIN_PROBE_IP="223.5.5.5"    # 主用链路探测目标（走临时 /32 路由强制经 usb0）
+# ⚠️ 探测主用是否恢复**不能用** `ping -I <src>` 或 `ping -I usb0`：
+#    备线激活时默认路由指向 usb1，绑定 usb0 会因无路由而 100% 丢包（已实测）。
+#    唯一可行手段：临时添加主机路由强制走 usb0，测完删除。
+BACKUP_IFUP_WAIT=10          # ifup 备线后等待 netifd 完成的轮询上限（秒）
+MAIN_HEAL_INTERVAL=60        # ★ 备线模式下「主用链路自愈」节拍（秒）
+                             #   解决备线激活后主用坏了无人修的盲区（见 main_wan_selfheal 注释）
+MOD_V6_WATCHDOG=1            # ★ 模块6：IPv6 自愈（检测 usb0 LLA/全局地址/默认路由缺失并修复）
+                             #   实测 2026-09-22：usb0 的 disable_ipv6 被置 1 时连 link-local 都没了，
+                             #   odhcp6c 报 LLA socket 错误、1_1_4v6 长期 pending；
+                             #   唯一有效手段是写回 disable_ipv6=0（ifup/重启 odhcpd 均无效）
+WAN_FAILOVER_DRYRUN=0        # ★ 1=演练模式：只记录“本该切换”，绝不改动路由/接口
+                             #   用途：验证切换逻辑时不中断网络（测试必备）
+                             #   教训：2026-09-18 真实测试切了 3 次，直接切断了用户的远程会话
+
+TECHNOLOGY="NR"
+PCI_1=209
+PCI_2=235
+DEFAULT_ARFCN=633984
+
+# ★ 2026-09-22 扫描择优（模块3）参数
+# 用 AT+QNWLOCK（Quectel 官方，QModem unisoc 分支同款）替代 AT+SPFORCEFRQ：
+#   实测 QNWLOCK 锁定/解锁**不打断 PDP**（全程 +CGACT: 1,1），无需 at_restore_pdp 收尾。
+#
+# ⚠ 参数取值的实测依据（2026-09-22 多次实测）：
+#   AT+QENG="neighbourcell" 返回的是**模组当前邻区测量快照**，而模组只在
+#   「未锁定 且 处于搜索/重选态」时才做邻区测量 → 锁定态返回 0 条、解锁初期不全。
+#   实测同一环境不同时刻返回条数：解锁后立即 4 条 / 12s 后 12 条 / 另一次 12s 后仅 1 条。
+#   故：settle 必须给足测量时间，且需多次扫描取并集。
+SCAN_SCOPE="common/5g"     # QNWLOCK 作用域：common/5g（SA）| common/lte
+SCAN_SETTLE=25             # 解锁后等待模组完成邻区测量的时长（秒）★ 12→25
+SCAN_MEAS_TIMES=5          # 邻区扫描次数（多次取并集，对抗快照不全）★ 3→5
+SCAN_MEAS_GAP=6            # 两次扫描间隔（秒，匹配测量周期）★ 4→6
+SCAN_LOCK_SETTLE=15        # 重新锁定后等待生效的时长（秒）
+SCAN_MIN_RSRP=-120         # 邻区 RSRP 门限（低于此值不选）
+SCAN_SAME_BAND_ONLY=1      # 1=仅在同频段内择优（按当前服务小区的 band 过滤 ARFCN）
+SCAN_BEST_MARGIN=3         # 最佳邻区需比当前服务小区好多少 dB 才值得重锁（防抖动）
+SCAN_VERIFY_TRIES=3        # 锁定后验证数据的重试次数
+SCAN_VERIFY_WAIT=8         # 每次验证前的等待（秒）—— 给模组留出驻留与 PDP 建立时间
+SCAN_EMPTY_RETRY=1         # 扫描为空时是否再等一轮重扫（1=是）
+SCAN_EMPTY_WAIT=20         # 重扫前额外等待（秒）
+
+PID_FILE="/var/run/cell_monitor.pid"
+LOG_FILE="/var/log/cell_monitor.log"
+PERSIST_DIR="/mnt/mmcblk0p27/cell_monitor_debug"
+DEBUG_DIR="/mnt/mmcblk0p27/cell_monitor_debug/switches"
+
+LAST_TIMED_SWITCH_HOUR=-1
+FAIL_COUNT=0          # 连续锁定失败次数
+MAX_FAILS=3           # 触发解锁的阈值
+INVALID_COUNT=0       # 连续「数据无效」计数（取数失败/字段异常）
+INVALID_REASON=""     # 最近一次数据无效的原因
+SENTINEL_COUNT=0      # 连续「哨兵值」计数（模组测量无效）
+CONN_FAIL_COUNT=0     # 连通性探测连续失败次数（诊断用）
+CURRENT_SOURCE=""    # 最近一次取数来源（HTTP / AT）
+CURRENT_BAND=""      # 最近一次服务小区频段（形如 N78），扫描择优用于同频段过滤
+CURRENT_ARFCN=""     # 最近一次服务小区绝对射频信道号（扫描择优用于恢复锁定）
+MODULE_ONLINE=1       # 模组在线状态（1=在线 0=掉线），用于掉线/恢复事件的边沿触发
+ONLINE_OK_STREAK=0    # 在线探测连续成功次数（用于确认稳定恢复）
+WAN_MODE="main"       # 当前 WAN 出口：main=主用(usb0/模组) backup=备线(usb1/手机)
+NET_FAIL_COUNT=0      # WAN 健康检查连续失败次数
+MAIN_OK_STREAK=0      # 主用链路探测连续成功次数（备线模式下用于判定切回）
+LAST_WAN_CHECK=0      # 上次 WAN 健康检查时间戳
+LAST_WAN_SWITCH=0     # 上次 WAN 切换时间戳（冷却用）
+QMODEM_QUIET_UNTIL=0  # ★ qmodem 兼容：静默期截止时间戳（锁定/解锁后暂停 WAN 判定）
+LAST_QMODEM_REDIAL=0  # ★ qmodem 兼容：上次请求 qmodem 重拨的时间戳
+
+# ★ 2026-09-22 新增：分层决策状态
+LAST_PCI_SWITCH=0       # 上次 PCI 切换时间戳（冷却用，防 PCI 来回抖动）
+MODULE_RECOVER_COUNT=0  # 本轮故障内模组恢复动作已尝试次数（超限则升级备线）
+LAST_CONN_RECHECK=0     # 上次数据连通性复核时间戳（按 CONN_RECHECK_INTERVAL 限流）
+LAST_MAIN_HEAL=0        # ★ 上次「主用链路自愈」时间戳（备线模式下按 MAIN_HEAL_INTERVAL 限流）
+LAST_V6_HEAL=0          # ★ 上次「IPv6 自愈」时间戳（按 MAIN_HEAL_INTERVAL 限流）
+
+# ★ 2026-09-22 新增：扫描择优状态
+LAST_SCAN_TIME=0        # 上次扫描择优时间戳（冷却用）
+SCAN_ATTEMPT_COUNT=0    # 本轮故障内扫描择优已尝试次数
+
+# ===================== 函数 =====================
+log() {
+    local msg="$1"
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $msg" >> "$LOG_FILE"
+    local lines
+    lines=$(wc -l < "$LOG_FILE" 2>/dev/null || echo "0")
+    if [ "$lines" -gt 200 ]; then
+        tail -n 200 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+    fi
+    return 0
+}
+
+persist_log() {
+    local msg="$1"
+    local date_str=$(date '+%Y-%m-%d')
+    local persist_file="${PERSIST_DIR}/${date_str}.log"
+    mkdir -p "$PERSIST_DIR" 2>/dev/null
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $msg" >> "$persist_file"
+}
+
+# 写入切换调试日志
+write_switch_debug_log() {
+    local timestamp=$(date '+%Y%m%d_%H%M%S')
+    local debug_file="${DEBUG_DIR}/switch_${timestamp}.log"
+    mkdir -p "$DEBUG_DIR" 2>/dev/null
+    
+    echo "=== 弱信号切换调试日志 ===" > "$debug_file"
+    echo "切换时间: $(date '+%Y-%m-%d %H:%M:%S')" >> "$debug_file"
+    echo "当前PCI: ${CURRENT_PCI:-未知}" >> "$debug_file"
+    echo "当前RSRP: ${CURRENT_RSRP:-未知} dBm" >> "$debug_file"
+    echo "取数来源: ${CURRENT_SOURCE:-未知}" >> "$debug_file"
+    echo "RSRP阈值: ${RSRP_THRESHOLD} dBm" >> "$debug_file"
+    echo "目标PCI: 根据当前PCI决定" >> "$debug_file"
+    echo "" >> "$debug_file"
+    echo "=== 最新50行系统日志 ===" >> "$debug_file"
+    tail -n 50 "$LOG_FILE" >> "$debug_file" 2>/dev/null
+    echo "" >> "$debug_file"
+    echo "=== 持久化日志记录 ===" >> "$debug_file"
+    local date_str=$(date '+%Y-%m-%d')
+    local persist_file="${PERSIST_DIR}/${date_str}.log"
+    if [ -f "$persist_file" ]; then
+        tail -n 20 "$persist_file" >> "$debug_file" 2>/dev/null
+    else
+        echo "持久化日志文件不存在" >> "$debug_file"
+    fi
+    
+    log "切换调试日志已写入: $debug_file"
+}
+
+login() {
+    local resp token
+    resp=$(curl $CURL_OPTS -X POST "$BASE_URL/api/auth/login" -H 'Content-Type: application/json' -d "{\"password\":\"$PASSWORD\"}")
+    token=$(echo "$resp" | jq -r '.token // empty')
+    [ -z "$token" ] && log "登录失败: $resp" && return 1
+    echo "$token"
+    return 0
+}
+
+get_current_band() {
+    local token="$1"
+    curl $CURL_OPTS -X GET "$BASE_URL/api/current_band" -H "Authorization: Bearer $token" -H 'Content-Type: application/json'
+}
+
+get_cells_list() {
+    local token="$1"
+    curl $CURL_OPTS -X GET "$BASE_URL/api/cells" -H "Authorization: Bearer $token" -H 'Content-Type: application/json'
+}
+
+# ===================== QModem 兼容辅助（2026-09-22 新增） =====================
+# 目的：与 qmodem 共用同一个 AT 串口时做到「不抢口、不误判、不抢拨号」。
+#   qmodem_section()      —— 解析 qmodem 的 modem-device 配置段
+#   qmodem_resolve()      —— 由该段取 at_port / 数据网卡，覆盖 AT_PORT / MAIN_WAN_IFACE
+#   qmodem_ubus()         —— 调 qmodem 的 ubus 方法（统一 8s 超时）
+#   qmodem_quiet_set/in_quiet() —— 锁定/解锁后设静默期，暂停 WAN 判定
+#   qmodem_redial()       —— 请 qmodem 自行重拨（优先于本脚本自行 ifup/ifdown）
+#   qmodem_lockcell_conflict_notice() —— 提示与 qmodem lockcell_boot_hook 的潜在冲突
+qmodem_section() {
+    local sec
+    if [ -n "$QMODEM_SECTION" ]; then
+        printf '%s\n' "$QMODEM_SECTION"
+        return 0
+    fi
+    # 优先：network 与主用网卡一致的 modem-device 段
+    for sec in $(uci -q show qmodem 2>/dev/null | sed -n 's/^qmodem\.\([^.=]*\)=modem-device$/\1/p'); do
+        if [ "$(uci -q get "qmodem.$sec.network")" = "$MAIN_WAN_IFACE" ]; then
+            printf '%s\n' "$sec"
+            return 0
+        fi
+    done
+    # 退化：第一个 modem-device 段
+    sec=$(uci -q show qmodem 2>/dev/null | sed -n 's/^qmodem\.\([^.=]*\)=modem-device$/\1/p' | head -n 1)
+    [ -n "$sec" ] || return 1
+    printf '%s\n' "$sec"
+    return 0
+}
+
+qmodem_resolve() {
+    local sec port iface
+    [ "$QMODEM_COMPAT" = "1" ] || return 1
+    sec=$(qmodem_section) || return 1
+    QMODEM_SECTION="$sec"
+
+    port=$(uci -q get "qmodem.$sec.at_port" 2>/dev/null)
+    [ -n "$port" ] || port=$(uci -q get "qmodem.$sec.valid_at_ports" 2>/dev/null | awk '{print $1}')
+    if [ -n "$port" ] && [ -c "$port" ]; then
+        AT_PORT="$port"
+    fi
+
+    iface=$(uci -q get "qmodem.$sec.network" 2>/dev/null)
+    [ -n "$iface" ] && MAIN_WAN_IFACE="$iface"
+    return 0
+}
+
+qmodem_ubus() {
+    local method="$1" args="${2:-}" out
+    [ "$QMODEM_COMPAT" = "1" ] || return 1
+    [ -n "$QMODEM_SECTION" ] || qmodem_resolve >/dev/null 2>&1
+    if [ -n "$args" ]; then
+        out=$(timeout 8 ubus call "$QMODEM_SERVICE" "$method" "$args" 2>/dev/null)
+    else
+        out=$(timeout 8 ubus call "$QMODEM_SERVICE" "$method" 2>/dev/null)
+    fi
+    [ -n "$out" ] || return 1
+    printf '%s\n' "$out"
+    return 0
+}
+
+# 静默期：锁定/解锁会打断 PDP，qmodem 随后会重拨；期间暂停 WAN 判定，避免误切备线
+qmodem_quiet_set() {
+    [ "$QMODEM_COMPAT" = "1" ] || return 0
+    QMODEM_QUIET_UNTIL=$(( $(date +%s) + QMODEM_QUIET_AFTER_LOCK ))
+    log "[兼容] 进入静默期 ${QMODEM_QUIET_AFTER_LOCK}s（等 qmodem 重拨）"
+    return 0
+}
+
+qmodem_in_quiet() {
+    [ "$QMODEM_COMPAT" = "1" ] || return 1
+    [ "${QMODEM_QUIET_UNTIL:-0}" -gt 0 ] 2>/dev/null || return 1
+    [ "$(date +%s)" -lt "$QMODEM_QUIET_UNTIL" ] && return 0
+    return 1
+}
+
+# 请 qmodem 重拨：优先走它的正规入口，而不是本脚本自行 ifup/ifdown
+qmodem_redial() {
+    [ "$QMODEM_COMPAT" = "1" ] || return 1
+    [ -n "$QMODEM_SECTION" ] || qmodem_resolve >/dev/null 2>&1
+    log "★ [兼容] 请求 qmodem 重拨 (section=$QMODEM_SECTION)"
+    qmodem_ubus modem_redial "{\"config_section\":\"$QMODEM_SECTION\"}" >/dev/null && return 0
+    qmodem_ubus modem_dial "{\"config_section\":\"$QMODEM_SECTION\"}" >/dev/null && return 0
+    return 1
+}
+
+# 静默期结束后主用仍不通 → 先请 qmodem 重拨（受切换冷却限流），再谈切备线
+qmodem_recover_if_needed() {
+    local now
+    [ "$QMODEM_COMPAT" = "1" ] || return 0
+    [ "$WAN_MODE" = "main" ] || return 0
+    qmodem_in_quiet && return 0
+    now=$(date +%s)
+    [ $((now - LAST_QMODEM_REDIAL)) -ge "$WAN_FAILOVER_COOLDOWN" ] || return 0
+    check_connectivity 1 && return 0
+    LAST_QMODEM_REDIAL=$now
+    persist_log "★ [兼容] 主用不通 → 请求 qmodem 重拨"
+    qmodem_redial
+    qmodem_quiet_set
+    return 0
+}
+
+qmodem_lockcell_conflict_notice() {
+    local en
+    [ "$QMODEM_COMPAT" = "1" ] || return 0
+    [ -n "$QMODEM_SECTION" ] || qmodem_resolve >/dev/null 2>&1
+    [ -n "$QMODEM_SECTION" ] || return 0
+    en=$(uci -q get "qmodem.$QMODEM_SECTION.lockcell_boot_hook_enabled" 2>/dev/null)
+    if [ "$en" = "1" ]; then
+        log "★ [兼容] qmodem 已启用 lockcell_boot_hook（开机自动下发锁定 AT），可能与本脚本的小区锁定互相覆盖"
+        persist_log "★ [兼容] 检测到 qmodem lockcell_boot_hook=1，请确认两边锁定策略不冲突"
+    fi
+    return 0
+}
+
+# ===================== AT 底层（展锐私有命令） =====================
+
+# 串口初始化：★ 不设波特率 —— option 驱动不支持改速
+# （stty ... 115200 会报 unable to perform all requested operations）
+at_open() {
+    [ "$AT_ENABLE" = "1" ] || return 1
+
+    # ★ QModem 兼容：串口从 qmodem uci 动态解析（它重枚举端口后本脚本仍能找到）
+    [ "$QMODEM_COMPAT" = "1" ] && qmodem_resolve >/dev/null 2>&1
+
+    [ -c "$AT_PORT" ] || { log "[AT] 串口不存在: $AT_PORT"; return 1; }
+
+    # ★ 兼容模式下串口由 at-daemon / tom_modem 统一管理，本脚本不做 stty（避免干扰其串口设置）
+    [ "$QMODEM_COMPAT" = "1" ] && return 0
+
+    stty -F "$AT_PORT" raw -echo -echoe -echok -echoctl -echoke \
+        cs8 -parenb -cstopb -crtscts -ixon -ixoff clocal 2>/dev/null
+    return 0
+}
+
+# ★ 模组在线探测（掉线检测的核心）
+# 返回：0=在线   1=掉线
+# 探测顺序：串口存在性（最快）→ AT 有响应 → HTTP 可达
+module_online() {
+    local resp code pid
+
+    if [ "$AT_ENABLE" = "1" ]; then
+        # 串口节点消失 = 立即判定掉线（USB 掉线/模组重启的典型特征，零开销）
+        [ -c "$AT_PORT" ] || return 1
+
+        # 端口在但需确认模组是否还有响应（固件卡死场景）
+        # 用后台读 + 固定 1s 等待：比 timeout cat 直读更快（后者会读满超时）
+        : > /tmp/cm_probe.bin
+        timeout "$AT_PROBE_TIMEOUT" cat "$AT_PORT" > /tmp/cm_probe.bin 2>/dev/null &
+        pid=$!
+        printf 'AT\r' > "$AT_PORT" 2>/dev/null
+        sleep 1
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
+        resp=$(tr -d '\000' < /tmp/cm_probe.bin 2>/dev/null | tr '\r' '\n')
+        rm -f /tmp/cm_probe.bin
+        printf '%s\n' "$resp" | grep -q 'OK' && return 0
+    fi
+
+    # AT 通道不可用（或未启用）时，退而探测 HTTP
+    if [ "$HTTP_ENABLE" = "1" ]; then
+        code=$(curl $CURL_OPTS -o /dev/null -w '%{http_code}' \
+               -X POST "$BASE_URL/api/auth/login" \
+               -H 'Content-Type: application/json' \
+               -d "{\"password\":\"$PASSWORD\"}" 2>/dev/null)
+        [ -n "$code" ] && [ "$code" != "000" ] && return 0
+    fi
+
+    return 1
+}
+
+# 发送一条 AT 命令并回显响应
+# 先排空旧数据（避免解析到上一次的陈旧响应），再发命令，再限时捕获
+at_cmd() {
+    local cmd="$1" wait_s="${2:-$AT_CAPTURE_SEC}"
+    local out tmo
+    [ "$AT_ENABLE" = "1" ] || return 1
+
+    # ---- QModem 兼容通道（优先）：与 qmodem 串行化同一串口，且必带超时防僵死 ----
+    if [ "$QMODEM_COMPAT" = "1" ]; then
+        [ -n "$AT_PORT" ] && [ -c "$AT_PORT" ] || qmodem_resolve >/dev/null 2>&1
+        tmo="$QMODEM_AT_TIMEOUT"
+        [ "$wait_s" -gt "$tmo" ] 2>/dev/null && tmo="$wait_s"
+
+        # 1) ★ 首选：at-daemon sendat（ubus 直调）——
+        #    结构化响应 + 自带 timeout + 与 QModem 串行化，实测 4ms
+        #    ★ 注意：at_via_daemon 的输出被 $( ) 捕获，必须再 printf 回传，
+        #      否则 at_cmd 的调用者会拿到空字符串（曾因此导致"取数全部失败"）
+        if [ "$QMODEM_USE_AT_DAEMON" = "1" ]; then
+            out=$(at_via_daemon "$cmd" "$tmo")
+            if [ -n "$out" ]; then
+                printf '%s\n' "$out"
+                return 0
+            fi
+            log "[AT] at-daemon(ubus) 无响应，回退 tom_modem -u"
+        fi
+
+        # 2) tom_modem -u（经 at-daemon 的 CLI 包装，同样串行化）
+        out=$(timeout $((tmo + 3)) tom_modem -u -d "$AT_PORT" -o a -c "$cmd" -t "$tmo" 2>/dev/null)
+        if [ -n "$out" ]; then
+            printf '%s\n' "$out" | tr -d '\000' | tr '\r' '\n'
+            return 0
+        fi
+        log "[AT] tom_modem -u 无响应，回退 tom_modem 直连"
+
+        # 3) tom_modem 直连（同样带超时；内部有信号量互斥）
+        out=$(timeout $((tmo + 3)) tom_modem -d "$AT_PORT" -o a -c "$cmd" -t "$tmo" 2>/dev/null)
+        if [ -n "$out" ]; then
+            printf '%s\n' "$out" | tr -d '\000' | tr '\r' '\n'
+            return 0
+        fi
+        log "[AT] tom_modem 直连无响应，回退裸写串口（旧行为）"
+    fi
+
+    # ---- 旧行为：直连裸写（仅作最后兜底）----
+    # ★ 端口不存在时立即失败：否则后面的 sleep/dd/cat 会白耗 ~1s/次
+    [ -c "$AT_PORT" ] || return 1
+    # 兜底前清理可能僵死的 tom_modem，避免串口被占死
+    [ "$QMODEM_COMPAT" = "1" ] && killall -9 tom_modem 2>/dev/null
+    # 串口初始化（兼容模式下前面已 return，不会走到 stty）
+    stty -F "$AT_PORT" raw -echo -echoe -echok -echoctl -echoke \
+        cs8 -parenb -cstopb -crtscts -ixon -ixoff clocal 2>/dev/null
+    # 排空策略：静置 1s 让在途 URC/上一条响应落地，再一次清空，避开混流
+    sleep 1
+    timeout 1 dd if="$AT_PORT" of=/dev/null bs=1 count=100000 2>/dev/null
+    printf '%s\r' "$cmd" > "$AT_PORT" 2>/dev/null
+    timeout "$wait_s" cat "$AT_PORT" 2>/dev/null | tr -d '\000' | tr '\r' '\n'
+}
+
+# SPENGMD 输出解析（复刻上游 parse_cell_to_vec）
+# 展锐用 '-' 同时作行分隔和负号：
+#   规则1 单独 '-'         → 换行
+#   规则2 ',-'             → 负号（属当前行）
+#   规则3 '--'             → 换行，且第二个 '-' 为负号
+# 行号：awk 1-based rows[i] == 上游 C 的 data[i-1]
+at_parse_cell() {
+    awk -v sinr_row="$1" '
+    function emit() { if (part != "") { r++; rows[r] = part } part = "" }
+    function col(k,    m, a) {
+        if (!(k in rows)) return ""
+        m = split(rows[k], a, ",")
+        return (m >= 1) ? a[1] : ""
+    }
+    {
+        s = $0; n = length(s); i = 1
+        while (i <= n) {
+            c = substr(s, i, 1)
+            if (c == "-") {
+                if (i > 1 && substr(s, i-1, 1) == ",") { part = part "-" }
+                else if (i < n && substr(s, i+1, 1) == "-") { emit(); part = "-"; i++ }
+                else { emit() }
+            } else { part = part c }
+            i++
+        }
+    }
+    END {
+        emit()
+        printf "band=%s\n",  col(1)
+        printf "arfcn=%s\n", col(2)
+        printf "pci=%s\n",   col(3)
+        printf "rsrp=%s\n",  col(4)
+        printf "rsrq=%s\n",  col(5)
+        printf "sinr=%s\n",  col(sinr_row)
+        printf "_rows=%d\n", r
+    }'
+}
+
+# 取字段值
+at_field() { printf '%s\n' "$1" | grep "^$2=" | cut -d= -f2; }
+
+# ===================== at-daemon ubus 通道（首选，2026-09-22 新增） =====================
+# 用法: at_via_daemon "AT+XXX" [超时秒]
+# 成功: 输出纯 AT 响应文本（已把 \r 转为 \n），返回 0
+# 失败: 无输出，返回 1
+#
+# 响应结构（实测）:
+#   { "status":"success", "response":"AT+CGMM\r\r\nRM500U-CN\r\n\r\nOK\r\n",
+#     "end_flag_matched":"OK", "response_time_ms":4 }
+# 关键：必须校验 status==success，否则可能拿到 "timeout"/"error" 的空壳响应。
+at_via_daemon() {
+    local cmd="$1" tmo="${2:-$QMODEM_AT_DAEMON_TIMEOUT}" json status resp
+
+    [ "$QMODEM_COMPAT" = "1" ] || return 1
+    [ "$QMODEM_USE_AT_DAEMON" = "1" ] || return 1
+
+    # 端口未就绪时先解析（qmodem 重枚举端口后仍能找到）
+    [ -n "$AT_PORT" ] && [ -c "$AT_PORT" ] || qmodem_resolve >/dev/null 2>&1
+    [ -c "$AT_PORT" ] || return 1
+
+    # ubus 调用本身加外层 timeout（防 daemon 自身僵死时连 ubus call 都挂住）
+    json=$(timeout $((tmo + 3)) ubus call at-daemon sendat \
+        "{\"at_port\":\"$AT_PORT\",\"at_cmd\":\"$cmd\",\"timeout\":$tmo}" 2>/dev/null)
+    [ -n "$json" ] || return 1
+
+    # 校验 status（无 jq 依赖：用 grep 提取，兼容 busybox）
+    status=$(printf '%s' "$json" | sed -n 's/.*"status"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)
+    [ "$status" = "success" ] || {
+        log "[AT] at-daemon 返回非成功: status=${status:-未知}"
+        return 1
+    }
+
+    # 提取 response 字段（JSON 转义处理：\r\n → 实际换行）
+    resp=$(printf '%s' "$json" | sed -n 's/.*"response"[[:space:]]*:[[:space:]]*"\(.*\)"[[:space:]]*,[[:space:]]*"response_length".*/\1/p' | head -n1)
+    # 兑底：若上面的贪婪匹配失败（响应里含转义引号），用整段提取
+    if [ -z "$resp" ]; then
+        resp=$(printf '%s' "$json" | sed -n 's/.*"response"[[:space:]]*:[[:space:]]*"\(.*\)".*/\1/p' | head -n1)
+    fi
+    [ -n "$resp" ] || return 1
+
+    # JSON 转义还原 → 真实文本（\r\n → 换行，\t → 制表，\\ → 反斜杠，\" → 引号）
+    printf '%s' "$resp" | sed 's/\\r\\n/\n/g; s/\\n/\n/g; s/\\r/\n/g; s/\\t/\t/g; s/\\\\/\\/g; s/\\"/"/g'
+    return 0
+}
+
+# ★ 小区数据有效性校验（关键：防误判与解析错位）
+# 实测故障样例（必须全部拒绝）：
+#   全0行： band=0   arfcn=0     pci=0   rsrp=0        （4G命令在5G驻留时的空数据）
+#   错位：  band=2   arfcn=-122  pci=0   rsrp=1.00      （URC 混流导致解析错位）
+# 参数: $1=band $2=arfcn $3=pci $4=rsrp
+valid_cell() {
+    local band="$1" arfcn="$2" pci="$3" rsrp="$4"
+
+    # band：必须为正整数，范围 1~512（NR/LTE 频段号）
+    case "$band" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$band" -ge 1 ] 2>/dev/null || return 1
+    [ "$band" -le 512 ] 2>/dev/null || return 1
+
+    # arfcn：必须为正整数（排除 0 与负数错位）
+    case "$arfcn" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$arfcn" -ge 1 ] 2>/dev/null || return 1
+
+    # pci：必须为正整数（排除 0）
+    case "$pci" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$pci" -ge 1 ] 2>/dev/null || return 1
+
+    # rsrp：NR 规范区间 -156~-31 dBm；放宽到 -160~-20 容忍定标误差
+    awk -v r="$rsrp" 'BEGIN{ exit !(r <= -20 && r >= -160) }' || return 1
+
+    return 0
+}
+
+# 通过 AT 读取信号；成功输出: network_type|band|arfcn|pci|rsrp|rsrq|sinr
+at_read_signal() {
+    local resp raw p rows band arfcn pci rsrp rsrq sinr a1 a2 a3
+
+    # ---- 5G 主小区（行数 >15 判为 5G，SINR 在第 16 行）----
+    resp=$(at_cmd "$AT_CMD_5G_SERVING")
+    raw=$(printf '%s\n' "$resp" | grep -E '^[0-9-]' | awk 'length($0) > 20' | head -1)
+    if [ -n "$raw" ]; then
+        p=$(printf '%s\n' "$raw" | at_parse_cell 16)
+        rows=$(at_field "$p" _rows)
+        if [ "${rows:-0}" -gt 15 ]; then
+            band=$(at_field "$p" band)
+            arfcn=$(at_field "$p" arfcn)
+            pci=$(at_field "$p" pci)
+            rsrp=$(at_field "$p" rsrp)
+            rsrq=$(at_field "$p" rsrq)
+            sinr=$(at_field "$p" sinr)
+            a1=$(awk -v v="$rsrp" 'BEGIN{printf "%.2f", v/100}')
+            a2=$(awk -v v="$rsrq" 'BEGIN{printf "%.2f", v/100}')
+            a3=$(awk -v v="$sinr" 'BEGIN{printf "%.2f", v/100}')
+            if valid_cell "$band" "$arfcn" "$pci" "$a1"; then
+                printf '5G NR|N%s|%s|%s|%s|%s|%s\n' "$band" "$arfcn" "$pci" "$a1" "$a2" "$a3"
+                return 0
+            fi
+            log "[AT] 5G 数据无效被拒: band=$band arfcn=$arfcn pci=$pci rsrp=$a1 rows=$rows"
+        fi
+    fi
+
+    # ---- 4G 主小区（行数 >33 判为 4G，SINR 在第 34 行）----
+    resp=$(at_cmd "$AT_CMD_4G_SERVING")
+    raw=$(printf '%s\n' "$resp" | grep -E '^[0-9-]' | awk 'length($0) > 20' | head -1)
+    if [ -n "$raw" ]; then
+        p=$(printf '%s\n' "$raw" | at_parse_cell 34)
+        rows=$(at_field "$p" _rows)
+        if [ "${rows:-0}" -gt 33 ]; then
+            band=$(at_field "$p" band)
+            arfcn=$(at_field "$p" arfcn)
+            pci=$(at_field "$p" pci)
+            rsrp=$(at_field "$p" rsrp)
+            rsrq=$(at_field "$p" rsrq)
+            sinr=$(at_field "$p" sinr)
+            a1=$(awk -v v="$rsrp" 'BEGIN{printf "%.2f", v/100}')
+            a2=$(awk -v v="$rsrq" 'BEGIN{printf "%.2f", v/100}')
+            a3=$(awk -v v="$sinr" 'BEGIN{printf "%.2f", v/100}')
+            if valid_cell "$band" "$arfcn" "$pci" "$a1"; then
+                printf '4G LTE|B%s|%s|%s|%s|%s|%s\n' "$band" "$arfcn" "$pci" "$a1" "$a2" "$a3"
+                return 0
+            fi
+            log "[AT] 4G 数据无效被拒: band=$band arfcn=$arfcn pci=$pci rsrp=$a1 rows=$rows"
+        fi
+    fi
+
+    return 1
+}
+
+# ===================== 统一取数：按 SIGNAL_SOURCE 定优先级，另一条兵底 =====================
+# 输出: source|network_type|band|arfcn|pci|rsrp|rsrq|sinr
+#   f1=source  f2=类型  f3=频段  f4=arfcn  f5=pci  f6=rsrp  f7=rsrq  f8=sinr
+read_signal() {
+    local token="$1" json line order
+
+    if [ "$SIGNAL_SOURCE" = "AT" ]; then order="at http"; else order="http at"; fi
+
+    for src in $order; do
+        case "$src" in
+            http)
+                [ "$HTTP_ENABLE" = "1" ] || continue
+                [ -n "$token" ] || token=$(login)   # 懒登录：AT 成功则完全不碰 HTTP
+                [ -n "$token" ] || continue
+                json=$(get_current_band "$token")
+                printf '%s' "$json" | grep -q '"network_type"' || continue
+                line=$(printf '%s' "$json" | jq -r '
+                    [ (.Data.network_type // ""), (.Data.band // ""),
+                      (.Data.arfcn // ""), (.Data.pci // ""),
+                      (.Data.rsrp // ""), (.Data.rsrq // ""),
+                      (.Data.sinr // "") ] | join("|")' 2>/dev/null)
+                if [ -n "$line" ]; then
+                    printf 'HTTP|%s\n' "$line"
+                    return 0
+                fi
+                ;;
+            at)
+                [ "$AT_ENABLE" = "1" ] || continue
+                line=$(at_read_signal)
+                if [ -n "$line" ]; then
+                    printf 'AT|%s\n' "$line"
+                    return 0
+                fi
+                ;;
+        esac
+    done
+
+    log "[取数] 所有通道均失败 (order=$order)"
+    return 1
+}
+
+# ===================== AT 小区锁定（展锐 SPFORCEFRQ 序列） =====================
+# 上游序列: SFUN=5(关射频) → SPFORCEFRQ=<4G>,0(解锁4G) → SPFORCEFRQ=<5G>,0(解锁5G)
+#            → SPFORCEFRQ=<band>,2,<arfcn>,<pci>(锁定) → SFUN=4(开射频) → CGACT=0,1
+#
+# ★★ 2026-09-22 本机关键修正（否则必断网）★★
+#   上游序列末尾的 `AT+CGACT=0,1` 是「先删再建」写法：先删 cid=1 的 PDP，
+#   再由上层拨号器重建。但本机 **NAT 模式 + qmodem_network 已禁用**（其 modem_dial.sh
+#   会误删 network.1_1_4，故停用），已无任何组件承担「重建 PDP」职责 →
+#   PDP 永久停用、sipa_eth0 无地址 → 全链路断网；而 usb0 的残留地址又让
+#   main_dataplane_up() 误报正常，形成"看着有 IP、实际全不通"的死局。
+#   修正：锁定/解锁后不再主动去激活 PDP，改为显式重连 PDP。
+#   另：SFUN=5(关射频) 本身就会打断 PDP，故重连是必需收尾动作，不是可选项。
+#
+# 收尾动作：确保 PDP 处于活跃状态（不活跃则重连）
+# 返回：0=PDP 活跃   1=仍不活跃
+at_restore_pdp() {
+    # 先看是否已经活跃（SFUN=4 开射频后固件有时会自动恢复 PDP）
+    if modem_pdp_active; then
+        log "[AT] PDP 已活跃，无需重连"
+        return 0
+    fi
+    # 首选：模组侧 connman 重连（本机实测数秒内恢复，且会重建 sipa_eth0 与默认路由）
+    if modem_pdp_reconnect; then
+        # 通知路由器侧重新拉取地址（固件 tether 会重新分配 usb0）
+        ifup "$MAIN_WAN_IFACE" >/dev/null 2>&1
+        return 0
+    fi
+    # 兜底：直接 AT 激活 cid=1（部分固件下 connman 未及时响应）
+    log "[AT] connman 重连未成功 → 尝试 AT+CGACT=1,1 直接激活"
+    at_cmd "AT+CGACT=1,1" >/dev/null
+    sleep "$AT_LOCK_SETTLE"
+    if modem_pdp_active; then
+        log "[AT] AT 直接激活成功 ✓"
+        ifup "$MAIN_WAN_IFACE" >/dev/null 2>&1
+        return 0
+    fi
+    log "[AT] ⚠ PDP 仍不活跃 —— 数据面可能不可用，交由分层决策处理"
+    persist_log "[AT] ⚠ 锁定/解锁后 PDP 未恢复"
+    return 1
+}
+
+at_lock_cell() {
+    local pci="$1" band="$AT_SPFORCEFRQ_5G" resp
+
+    case "$TECHNOLOGY" in
+        NR|nr|5G|5g)   band="$AT_SPFORCEFRQ_5G" ;;
+        LTE|lte|4G|4g) band="$AT_SPFORCEFRQ_4G" ;;
+    esac
+
+    at_open || return 1
+    # ★ QModem 兼容：关射频会让 qmodem 随后重拨，先进入静默期，避免 WAN 判定误判
+    qmodem_quiet_set
+    log "[AT] 锁定序列开始: PCI=$pci arfcn=$DEFAULT_ARFCN band=$band"
+
+    at_cmd "AT+SFUN=5" >/dev/null                                  # 1. 关射频
+    sleep "$AT_LOCK_SETTLE"
+    at_cmd "AT+SPFORCEFRQ=$AT_SPFORCEFRQ_4G,0" >/dev/null         # 2. 解锁 4G
+    sleep "$AT_LOCK_SETTLE"
+    at_cmd "AT+SPFORCEFRQ=$AT_SPFORCEFRQ_5G,0" >/dev/null         # 3. 解锁 5G
+    sleep "$AT_LOCK_SETTLE"
+    resp=$(at_cmd "AT+SPFORCEFRQ=$band,2,$DEFAULT_ARFCN,$pci")      # 4. 锁定小区
+    sleep "$AT_LOCK_SETTLE"
+    at_cmd "AT+SFUN=4" >/dev/null                                  # 5. 开射频
+    sleep "$AT_LOCK_SETTLE"
+    # 6. ★ 收尾：把 PDP 拉回来（不再用 CGACT=0,1 去激活）
+    at_restore_pdp
+
+    if printf '%s' "$resp" | grep -qE '^[[:space:]]*OK'; then
+        log "[AT] 锁定成功: PCI=$pci"
+        persist_log "[AT] 锁定成功: PCI=$pci"
+        return 0
+    fi
+    # 部分固件不回 OK，只要无 ERROR 即视作已下发
+    if printf '%s' "$resp" | grep -qE 'ERROR'; then
+        log "[AT] 锁定失败: PCI=$pci 响应=$(printf '%s' "$resp" | tr '\n' ' ' | cut -c1-80)"
+        return 1
+    fi
+    log "[AT] 锁定命令已下发: PCI=$pci"
+    persist_log "[AT] 锁定命令已下发: PCI=$pci"
+    return 0
+}
+
+# AT 解锁小区（解锁 4G/5G 强制频点）
+at_unlock_cell() {
+    at_open || return 1
+    # ★ QModem 兼容：解锁同样会打断 PDP，进入静默期
+    qmodem_quiet_set
+    log "[AT] 解锁序列开始"
+    at_cmd "AT+SFUN=5" >/dev/null
+    sleep "$AT_LOCK_SETTLE"
+    at_cmd "AT+SPFORCEFRQ=$AT_SPFORCEFRQ_4G,0" >/dev/null
+    sleep "$AT_LOCK_SETTLE"
+    at_cmd "AT+SPFORCEFRQ=$AT_SPFORCEFRQ_5G,0" >/dev/null
+    sleep "$AT_LOCK_SETTLE"
+    at_cmd "AT+SFUN=4" >/dev/null
+    sleep "$AT_LOCK_SETTLE"
+    # ★ 收尾：解锁后同样必须把 PDP 拉回来（见 at_lock_cell 头部说明）
+    at_restore_pdp
+    log "[AT] 解锁完成"
+    persist_log "[AT] 解锁完成"
+    return 0
+}
+
+# ===================== 小区解锁：按 LOCK_SOURCE 定优先级 =====================
+http_unlock_cell() {
+    local token="$1" resp success
+    [ "$HTTP_ENABLE" = "1" ] || return 1
+    [ -n "$token" ] || token=$(login)
+    [ -n "$token" ] || return 1
+    resp=$(curl $CURL_OPTS -X POST "$BASE_URL/api/unlock_cell" -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d '{}')
+    success=$(printf '%s' "$resp" | jq -r '.Data.success // false' 2>/dev/null)
+    [ "$success" = "true" ] || return 1
+    log "解锁小区成功(HTTP)"
+    persist_log "解锁小区成功(HTTP)"
+    return 0
+}
+
+unlock_cell() {
+    local token="$1" order
+    if [ "$LOCK_SOURCE" = "AT" ]; then order="at http"; else order="http at"; fi
+
+    for src in $order; do
+        case "$src" in
+            at)   [ "$AT_ENABLE" = "1" ] && at_unlock_cell && return 0 ;;
+            http) http_unlock_cell "$token" && return 0 ;;
+        esac
+    done
+
+    log "解锁小区失败: 所有通道均未成功"
+    return 1
+}
+
+# 记录解锁后连接的基站信息及可用小区列表
+record_unlocked_cell() {
+    local token="$1" line network_type band pci rsrp
+    sleep 5   # 等待设备重新连接网络
+    # 记录当前连接的基站（统一取数：AT/HTTP 按优先级）
+    line=$(read_signal "$token")
+    network_type=$(printf '%s' "$line" | cut -d'|' -f2)
+    band=$(printf '%s' "$line" | cut -d'|' -f3)
+    pci=$(printf '%s' "$line" | cut -d'|' -f5)
+    rsrp=$(printf '%s' "$line" | cut -d'|' -f6)
+    persist_log "解锁后当前基站 - 类型: $network_type, 频段: $band, PCI: $pci, RSRP: $rsrp dBm"
+    log "解锁后当前基站 - 类型: $network_type, 频段: $band, PCI: $pci, RSRP: $rsrp dBm"
+
+    # 获取并记录可用小区列表（需 HTTP；AT 模式下降级跳过）
+    sleep 2
+    [ -n "$token" ] || token=$(login)
+    local cells_json=$(get_cells_list "$token")
+    local cells_count=$(echo "$cells_json" | jq '.Data | length' 2>/dev/null)
+    if [ "$cells_count" -gt 0 ]; then
+        persist_log "可用小区列表 (共 $cells_count 个):"
+        echo "$cells_json" | jq -r '.Data[] | "  PCI: \(.pci), 频段: \(.band), RSRP: \(.rsrp) dBm, 服务小区: \(.isServing)"' | while read line; do
+            persist_log "$line"
+        done
+    else
+        persist_log "无法获取可用小区列表或列表为空"
+    fi
+}
+
+# 处理锁定失败：增加计数，若达到阈值则解锁并记录
+handle_lock_failure() {
+    local token="$1"
+    FAIL_COUNT=$((FAIL_COUNT + 1))
+    log "锁定失败，连续失败次数: $FAIL_COUNT"
+    if [ $FAIL_COUNT -ge $MAX_FAILS ]; then
+        log "连续 ${MAX_FAILS} 次锁定失败，执行解锁操作"
+        unlock_cell "$token"
+        record_unlocked_cell "$token"
+        FAIL_COUNT=0   # 重置计数器
+    fi
+}
+
+# 锁定成功时重置计数器
+reset_fail_count() {
+    if [ $FAIL_COUNT -ne 0 ]; then
+        log "锁定成功，重置连续失败计数器"
+        FAIL_COUNT=0
+    fi
+}
+
+# ===================== 连通性探测（哨兵值双证据） =====================
+# 返回：0=能连通公网   1=不通
+# 两级探测：ICMP（快，~0.03s）→ HTTP/TCP（ICMP 被封时兜底）
+# ⚠️ 不用 nc -z：busybox nc 无此选项，且退出码恒为 0 不可信
+# 用法：check_connectivity [quiet]   quiet=1 时不写日志（供高频健康检查用，避免刷日志）
+check_connectivity() {
+    local t="$CONN_TEST_TIMEOUT" tgt code quiet="$1"
+
+    for tgt in $CONN_PING_TARGETS; do
+        if ping -c 1 -W "$t" "$tgt" >/dev/null 2>&1; then
+            [ "$quiet" = "1" ] || log "[连通性] ICMP 到 $tgt 正常"
+            return 0
+        fi
+    done
+
+    # ICMP 全部失败 → 试 TCP（拿到非 000 的 http_code 即说明链路通）
+    for tgt in $CONN_HTTP_TARGETS; do
+        code=$(curl -s -m "$t" -o /dev/null -w '%{http_code}' "$tgt" 2>/dev/null)
+        if [ -n "$code" ] && [ "$code" != "000" ]; then
+            [ "$quiet" = "1" ] || log "[连通性] TCP 到 $tgt 正常 (code=$code) —— ICMP 可能被封"
+            return 0
+        fi
+    done
+
+    [ "$quiet" = "1" ] || log "[连通性] ICMP 与 TCP 均失败 → 判定断网"
+    return 1
+}
+
+# ===================== WAN 故障转移（主用 5G 模组 ⇄ 备线手机） =====================
+# ★ 与 AT/小区逻辑解耦：AT 通道可用性与数据链路可用性互不影响，
+#   因此切换与切回一律以「公网连通性」为权威判据，AT 状态只作辅助触发。
+
+# ===================== 主用网关：向系统自取（2026-09-22 新增） =====================
+# 背景：网关由运营商 DHCP 下发且随重拨变化，不能写死（旧值 192.168.66.1 已失效）。
+# 策略：按权威性依次取，取到后写入缓存，供「备线模式下主用接口已无地址」时使用：
+#   1) netifd：ubus network.interface.<主用接口> status 的 route[].nexthop（DHCP 下发值，最权威）
+#   2) 路由表：ip route show default 中 dev <MAIN_WAN_IFACE> 的 via（仅主用生效时有）
+#   3) uci：network.<接口>.gateway（静态配置时）
+#   4) 网段推导：<MAIN_WAN_IFACE> 自身 IPv4 的前三段 + .1（直通与 RNDIS 均成立）
+#   5) 运行时缓存 → 配置兜底（MAIN_WAN_GW，默认留空 ⇒ 取不到则不改路由，宁可不动也不装错）
+MAIN_WAN_GW_CACHE=""        # 运行时缓存（主用模式下实时刷新）
+
+# 主用对应的 netifd 接口名（优先 qmodem 配置段名；否则在 uci 中找使用该网卡且当前 up 的接口）
+main_wan_netifd() {
+    local cand up
+    if [ -n "$QMODEM_SECTION" ] && [ "$(uci -q get "network.$QMODEM_SECTION")" = "interface" ]; then
+        printf '%s\n' "$QMODEM_SECTION"
+        return 0
+    fi
+    for cand in $(uci -q show network 2>/dev/null | sed -n 's/^network\.\([^.=]*\)=interface$/\1/p'); do
+        if [ "$(uci -q get "network.$cand.device")" != "$MAIN_WAN_IFACE" ] && \
+           [ "$(uci -q get "network.$cand.ifname")" != "$MAIN_WAN_IFACE" ]; then
+            continue
+        fi
+        up=$(timeout 5 ubus call "network.interface.$cand" status 2>/dev/null | jq -r '.up // false' 2>/dev/null)
+        if [ "$up" = "true" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 取路由表中指向主用网卡的网关（via）
+main_wan_gw_from_route() {
+    ip route show "$@" 2>/dev/null | awk -v d="$MAIN_WAN_IFACE" '$0 ~ ("dev " d "( |$)")
+        { for (i = 1; i <= NF; i++) if ($i == "via") { print $(i + 1); exit } }'
+}
+
+main_wan_gw() {
+    local iface gw=""
+
+    iface=$(main_wan_netifd 2>/dev/null)
+    # 1) netifd（DHCP 下发值）
+    if [ -n "$iface" ]; then
+        gw=$(timeout 6 ubus call "network.interface.$iface" status 2>/dev/null \
+             | jq -r '[.route[]? | select(.target=="0.0.0.0") | .nexthop][0] // empty' 2>/dev/null)
+    fi
+    # 2) 默认路由（主用当前生效时）
+    [ -n "$gw" ] || gw=$(main_wan_gw_from_route default)
+    # 3) uci 静态网关
+    [ -n "$iface" ] && [ -z "$gw" ] && gw=$(uci -q get "network.$iface.gateway" 2>/dev/null)
+    # 4) 网段推导（接口地址前三段 + .1）
+    [ -n "$gw" ] || gw=$(ip -4 -o addr show "$MAIN_WAN_IFACE" 2>/dev/null | awk '{print $4}' \
+        | head -n 1 | cut -d/ -f1 | awk -F. 'NF==4 { print $1"."$2"."$3".1" }')
+    # 5) 缓存 → 配置兜底
+    if [ -z "$gw" ]; then
+        gw="$MAIN_WAN_GW_CACHE"
+        [ -n "$gw" ] && log "[WAN] 实时取不到主用网关，沿用缓存 $gw"
+    fi
+    if [ -z "$gw" ]; then
+        gw="$MAIN_WAN_GW"
+        [ -n "$gw" ] && log "[WAN] 网关各级来源均失败，回退配置值 $gw"
+    fi
+
+    [ -n "$gw" ] && MAIN_WAN_GW_CACHE="$gw"
+    printf '%s\n' "$gw"
+    return 0
+}
+
+# 探测主用链路（usb0）是否恢复：临时加 /32 主机路由强制走 usb0，测完删除
+# ⚠️ 不能用 `ping -I <源地址>` 或 `ping -I usb0`：备线激活时默认路由指向 usb1，
+#    绑定 usb0 会因找不到路由而 100% 丢包（已实测），临时主机路由是唯一可行手段
+#
+# ★★ 2026-09-22 误判修复（重要）★★
+#   旧实现 `ip route add ... 2>/dev/null` 后直接 ping，**忽略了加路由是否成功**：
+#     实测（备线激活、usb0 无 IP 时）：
+#       ip route add 223.5.5.5/32 via 192.168.106.2 dev usb0
+#         → RTNETLINK answers: Network unreachable   ← 加路由失败
+#       但脚本继续 ping → 包按**备线**默认路由出去 → ping 通
+#       → 误判"主用已恢复" → 反复触发 wan_to_main 但永远切不回去
+#   修正：加路由失败即判定"主用不可用"，**不再 ping**（避免用备线结果冒充主用）。
+#   另加双重证据：先确认 usb0 有 IPv4 地址 + 能到达模组网关（数据链路层），再做公网探测。
+main_wan_ok() {
+    local rc gw
+
+    # ---- 前置：主用接口必须有 IPv4 地址（无地址时加路由必然失败，直接判不可用）----
+    ip -4 addr show "$MAIN_WAN_IFACE" 2>/dev/null | grep -q "inet " || {
+        log "[WAN] 主用接口 $MAIN_WAN_IFACE 无 IPv4 地址 → 判定不可用"
+        return 1
+    }
+
+    # ★ 网关向系统实时自取（DHCP 下发值会随运营商重拨变化）
+    gw=$(main_wan_gw)
+    if [ -z "$gw" ]; then
+        log "[WAN] 无可用主用网关，跳过主用探测"
+        return 1
+    fi
+
+    # ---- ★ 关键修正：加路由失败 → 直接判定主用不可用（不要 ping）----
+    if ! ip route add "$MAIN_PROBE_IP/32" via "$gw" dev "$MAIN_WAN_IFACE" 2>/dev/null; then
+        log "[WAN] 主用探测路由添加失败（$MAIN_PROBE_IP via $gw dev $MAIN_WAN_IFACE）→ 判定不可用"
+        return 1
+    fi
+
+    # ---- 二次确认：确认真的走了 usb0（防路由被其他规则抢占）----
+    if ! ip route get "$MAIN_PROBE_IP" 2>/dev/null | grep -q "dev $MAIN_WAN_IFACE"; then
+        log "[WAN] 探测路由未生效（未走 $MAIN_WAN_IFACE）→ 判定不可用"
+        ip route del "$MAIN_PROBE_IP/32" 2>/dev/null
+        return 1
+    fi
+
+    ping -c 1 -W "$CONN_TEST_TIMEOUT" "$MAIN_PROBE_IP" >/dev/null 2>&1
+    rc=$?
+    ip route del "$MAIN_PROBE_IP/32" 2>/dev/null
+    return $rc
+}
+
+# 备线是否真正激活（有地址 且 默认路由已指向它）
+backup_wan_active() {
+    ip -4 addr show "$BACKUP_WAN_IFACE" 2>/dev/null | grep -q "inet " && \
+    ip route show default 2>/dev/null | grep -q "dev $BACKUP_WAN_IFACE"
+}
+
+# ===================== 数据面 / 备线可用性判据（2026-09-22 新增） =====================
+# ★ 用于决策链分层：区分「数据面没建起来」与「数据面正常但小区无业务」
+
+# 主用数据面是否已建立（usb0 有 IPv4 地址 且 有默认路由指向它）
+# 返回：0=已建立   1=未建立
+main_dataplane_up() {
+    ip -4 addr show "$MAIN_WAN_IFACE" 2>/dev/null | grep -q "inet " || return 1
+    ip route show default 2>/dev/null | grep -q "dev $MAIN_WAN_IFACE" || return 1
+    return 0
+}
+
+# 备线设备是否物理存在（守卫：不存在时不做无效切换）
+# 返回：0=存在   1=不存在
+backup_device_present() {
+    [ -e "/sys/class/net/$BACKUP_WAN_IFACE" ] && return 0
+    # 若 uci 里显式指定了其他设备名，也一并检查
+    local dev
+    dev=$(uci -q get "network.$BACKUP_WAN_UCI.device" 2>/dev/null)
+    [ -n "$dev" ] && [ -e "/sys/class/net/$dev" ] && return 0
+    return 1
+}
+# 模组侧 PDP 是否活跃（AT+CGACT? 中 cid=1 是否为 1）
+# 返回：0=活跃   1=不活跃/查询失败
+# ★ 2026-09-22 新增：这是定位「usb0 有 IP 但完全不通」的关键判据。
+#   背景：NAT 模式下 usb0 地址由固件 connman tether 分配，**即使模组 PDP 已去激活**，
+#         usb0 的 192.168.106.x 地址与默认路由**仍然存在** → main_dataplane_up() 返回 0，
+#         于是旧逻辑认为"数据面正常"而跳过模组恢复。
+#   而本脚本的 AT 锁定/解锁序列末尾都会执行 `AT+CGACT=0,1`（去激活 PDP），
+#   在 qmodem_network 已禁用的前提下**无人重新拨号** → PDP 永久失效 → 全链路断网。
+modem_pdp_active() {
+    local resp
+    resp=$(at_cmd "AT+CGACT?" 2>/dev/null)
+    printf '%s' "$resp" | grep -qE '\+CGACT:[[:space:]]*1,[[:space:]]*1' && return 0
+    return 1
+}
+
+# ★ 模组侧 tether 数据链路是否真的通（路由器 → 模组 usb0 网关）
+# 返回：0=通   1=不通
+#
+# ★★ 2026-09-22 新增（本次真实故障的根因判据）★★
+#   现象：模组侧所有指标都"正常"——`Powered=True`、`Tethering=True`、
+#         `netstat` 显示 `0.0.0.0:67` 在监听、`usb0=192.168.106.2` 有地址、
+#         `sipa_eth0` 有运营商地址且模组自己能 ping 外网；
+#         但路由器侧 `udhcpc: broadcasting discover` 反复发却**无任何响应**，
+#         `ping 192.168.106.2` 100% 丢包、ARP 表为空 → **数据链路层彻底不通**。
+#   ⇒ 上述 connman 状态位**无法反映 tether 真实健康**，唯一可靠判据是
+#     「路由器能否 ping 通模组 usb0 网关」。本函数即该判据。
+modem_tether_up() {
+    ping -c 1 -W 2 "$MODEM_TETHER_GW" >/dev/null 2>&1
+}
+
+# 恢复模组侧 tether（gadget 共享链路）
+# 返回：0=成功   1=失败
+# ★ 2026-09-22 新增：实测 `connmanctl tether gadget off` → `enable gadget`
+#   → `tether gadget on` 可立即修复上述静默失效（usb0 秒级拿回 192.168.106.3/24）。
+#   ⚠ 顺序不可颠倒：off 后必须 `enable gadget`（否则 `tether on` 报 Permission denied，
+#     已在 2026-09-22 实测踩中），最后才 on。
+modem_tether_recover() {
+    log "[恢复] 级3：重置模组侧 gadget tether（off → enable → on）"
+    persist_log "[恢复] 级3 重置模组 tether"
+    adb -s "$MODEM_ADB_SN" shell \
+        "connmanctl tether gadget off >/dev/null 2>&1; sleep 2; \
+         connmanctl enable gadget >/dev/null 2>&1; sleep 1; \
+         connmanctl tether gadget on >/dev/null 2>&1" >/dev/null 2>&1
+    sleep 8
+    modem_tether_up && { log "[恢复] 级3 成功：tether 链路已恢复 ✓"; return 0; }
+    log "[恢复] 级3 后 tether 仍不通 ✗"
+    return 1
+}
+
+# 请模组侧重新拨号 / 重连 PDP / 重置 tether —— 本机数据面恢复手段
+# 返回：0=恢复成功   1=失败
+#
+# ★ 2026-09-22 三级策略（全部经实测验证）：
+#   级1 `AT+QNETDEVCTL=1,1,0` —— **主动拨号**（首选）
+#     实测：网络正常时发送无干扰；先 `AT+CGACT=0,1` 人为去激活 PDP 后发送，
+#     15s 内 PDP 恢复为 1,1、connman 同步由 Connected=False → True、ping 恢复正常，30s 后稳定。
+#     响应含 `^NDISSTATEX:1,1,,0,NULL` 事件 → 证明固件确实执行了拨号，非空操作。
+#     ★ 不冲突 connman：反而把 connman 状态一起带回来。
+#     参数语义（实测）：`<cid>,<op>,<state>`
+#       op=1 → 拨号（配合 state=0 即"同步立即拨号"，正是我们要的）
+#       op=2 → 仅改配置（会把 state 重置，**不要**用它拨号）
+#       op=3 → 查询/触发状态上报（实测会引发额外事件，勿用于拨号）
+#     故拨号必须用 `=1,1,0`；**不用** `=1,1,1`（那是 8s→512s 退避的被动自动重连，
+#     与 connman 并存有打架风险，且生效时机不可控）。
+#   级2 `connmanctl connect` —— PDP 相关兜底（走独立 ADB 通道，AT 挂了也能用）
+#   级3 `connmanctl tether gadget off/enable/on` —— **tether 静默失效专用**
+#     （模组内部一切正常、但主机侧链路不通时，只有这一级有效）
+modem_pdp_reconnect() {
+    local resp
+
+    # ---- 级1：AT 主动拨号（首选，快且同步） ----
+    log "[恢复] 级1：AT 主动拨号（AT+QNETDEVCTL=1,1,0）"
+    resp=$(at_cmd "AT+QNETDEVCTL=1,1,0" 2>/dev/null)
+    if printf '%s' "$resp" | grep -qE 'OK'; then
+        sleep 12
+        if modem_pdp_active && modem_tether_up; then
+            log "[恢复] 级1 成功：PDP 已重激活且 tether 通 ✓"
+            persist_log "[恢复] ✓ AT 主动拨号恢复成功"
+            return 0
+        fi
+        log "[恢复] 级1 已下发但 PDP/tether 仍未恢复 → 升级级2"
+    else
+        log "[恢复] 级1 无响应/失败（AT 通道可能不通）→ 升级级2"
+    fi
+
+    # ---- 级2：connman 重连（兜底，走 ADB 独立通道） ----
+    log "[恢复] 级2：模组侧 connman 重连（connmanctl connect $MODEM_CTX）"
+    persist_log "[恢复] 级2 模组侧 connman 重连"
+    adb -s "$MODEM_ADB_SN" shell "connmanctl connect $MODEM_CTX" >/dev/null 2>&1
+    sleep 12
+    if modem_pdp_active && modem_tether_up; then
+        log "[恢复] 级2 成功：PDP 已重激活且 tether 通 ✓"
+        persist_log "[恢复] ✓ connman 重连恢复成功"
+        return 0
+    fi
+
+    # ---- 级3：重置 tether（模组内部正常、主机侧链路不通时唯一有效手段） ----
+    if modem_tether_recover; then
+        return 0
+    fi
+
+    log "[恢复] 三级均失败 ✗"
+    persist_log "[恢复] ✗ 三级恢复均失败"
+    return 1
+}
+
+# ===================== ★ 路由器侧自愈（2026-09-22 新增） =====================
+# 目标：覆盖"问题出在路由器而非模组"的故障，避免误把责任推给模组。
+# 已知两类真实故障：
+#   ① 接口配置被删：QModem 的 modem_dial.sh:800/851 会 `uci delete network.1_1_4`
+#      → ifup 报 "Interface 1_1_4 not found"，任何 ifup 都无效
+#   ② udhcpc 僵死：进程在跑但不再发 DISCOVER / 拿到租约后不放地址
+#      → usb0 长期无 IP，而 ifup 只是重启同一个僵死进程
+
+# 接口配置是否完整（uci 中是否还有 network.<iface> 段）
+# 返回：0=完整   1=缺失
+router_iface_cfg_ok() {
+    local n
+    n=$(uci show network 2>/dev/null | grep -c "^network\.$MAIN_WAN_UCI=")
+    [ "${n:-0}" -gt 0 ] 2>/dev/null
+}
+
+# 从备份恢复接口配置（应对 QModem 删除 network.1_1_4）
+# 返回：0=已恢复   1=无法恢复
+router_restore_iface_cfg() {
+    [ "$ROUTER_SELFHEAL" = "1" ] || return 1
+    router_iface_cfg_ok && return 0
+
+    log "[恢复] ★ 接口配置 $MAIN_WAN_UCI 缺失（疑被 QModem 删除）→ 尝试从备份恢复"
+    persist_log "[恢复] ★ 接口配置缺失，从备份恢复"
+
+    if [ ! -f "$CONFIG_BACKUP" ]; then
+        log "[恢复] ✗ 备份文件不存在: $CONFIG_BACKUP"
+        return 1
+    fi
+
+    cp -f "$CONFIG_BACKUP" /etc/config/network 2>/dev/null || {
+        log "[恢复] ✗ 复制备份失败"
+        return 1
+    }
+    uci commit network 2>/dev/null
+    ubus call network reload >/dev/null 2>&1
+    sleep 4
+
+    if router_iface_cfg_ok; then
+        log "[恢复] ✓ 接口配置已恢复"
+        persist_log "[恢复] ✓ 接口配置已恢复"
+        return 0
+    fi
+    log "[恢复] ✗ 恢复后仍缺失"
+    return 1
+}
+
+# 重启主用接口的 udhcpc（应对僵死：进程在跑但不再工作）
+# 返回：0=已重启   1=未执行
+router_restart_udhcpc() {
+    [ "$ROUTER_SELFHEAL" = "1" ] || return 1
+
+    log "[恢复] ★ 重启 $MAIN_WAN_IFACE 的 udhcpc（疑僵死）"
+    persist_log "[恢复] ★ 重启 udhcpc"
+    # 先杀掉本接口的 udhcpc（只杀 usb0 的，不动备线）
+    local pid
+    pid=$(cat "/var/run/udhcpc-$MAIN_WAN_IFACE.pid" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        kill "$pid" 2>/dev/null
+        sleep 2
+    fi
+    # 清掉残留地址，避免旧租约干扰新 DISCOVER
+    ip addr flush dev "$MAIN_WAN_IFACE" 2>/dev/null
+    sleep 1
+    # ifup 会重新拉起 udhcpc
+    ifup "$MAIN_WAN_UCI" >/dev/null 2>&1
+    sleep 12
+    return 0
+}
+
+# 模组侧恢复（轻量、可逆）：ifup 为主，必要时才触及模组
+# ★ 不再使用 quec_lan.sh restart（实测会触发 QModem 删除 network 接口配置）
+recover_modem_dataplane() {
+    log "[恢复] 数据面未建立 → 拉起主用接口"
+
+    # ---- 前置：接口配置完整性（配置被删时 ifup 无意义）----
+    if ! router_iface_cfg_ok; then
+        router_restore_iface_cfg || log "[恢复] 接口配置缺失且无法恢复，继续尝试"
+    fi
+
+    ifup "$MAIN_WAN_IFACE" >/dev/null 2>&1
+    sleep 6
+    ifup "1_1_4v6" >/dev/null 2>&1
+    sleep 3
+    if main_dataplane_up; then
+        log "[恢复] 接口已拉起 ✓"
+        return 0
+    fi
+    log "[恢复] ifup 无效 → 请模组侧重连 PDP"
+    modem_pdp_reconnect
+    ifup "$MAIN_WAN_IFACE" >/dev/null 2>&1
+    sleep 6
+    main_dataplane_up && { log "[恢复] PDP 重连后成功 ✓"; return 0; }
+
+    # ---- 最后手段：udhcpc 僵死（进程在跑但不再发 DISCOVER）----
+    #   实测：模组 tether 恢复正常后，udhcpc 仍可能不再拿租约 → 必须杀掉重启
+    log "[恢复] 仍未成功 → 重启 udhcpc"
+    router_restart_udhcpc
+    main_dataplane_up && { log "[恢复] udhcpc 重启后成功 ✓"; return 0; }
+
+    log "[恢复] 仍失败 ✗"
+    return 1
+}
+
+# ===================== ★ IPv6 自愈（2026-09-22 新增） =====================
+# 背景（真实故障，2026-09-22 实测）：
+#   路由器 usb0 的 IPv6 会因 **`disable_ipv6` 被置 1** 而彻底失效（原因未完全确定，
+#   疑与 tether 重置 / 接口 down-up / 固件 IPv6 tether 抖动有关），症状链：
+#     · `ip -6 addr show usb0` **连 link-local 都没有**
+#     · odhcp6c 报 `usb0: error connecting LLA socket` + `Failed to send SOLICIT (Address not available)`
+#     · odhcpd 报 `Failed to send to ff02::2%1_1_4v6@usb0 (Address not available)`
+#     · `network.interface.1_1_4v6` 长期 `up=false / pending=true`
+#     · 而模组侧 v6 完全正常（`sipa_eth0` 有全局地址、模组自身 ping6 通）
+#   ⇒ 只 ifup/ifdown、重启 odhcpd **都无效**，唯一有效手段是把 `disable_ipv6` 写回 0。
+#     写回后 link-local 立即出现，随后 ifup 1_1_4v6 即拿到全局地址与默认路由。
+#   ⚠️ 首次写入可能不生效（内核需先经过一次地址回收），故连续写两次并留出间隔。
+
+# usb0 的 IPv6 是否已启用（link-local 是否在）
+# 返回：0=正常   1=未启用
+router_v6_ready() {
+    ip -6 addr show "$MAIN_WAN_IFACE" 2>/dev/null | grep -q 'inet6 fe80'
+}
+
+# 修复 usb0 的 IPv6 开关并重建 v6 接口
+# 返回：0=已恢复   1=失败
+router_v6_recover() {
+    log "[恢复] ★ usb0 IPv6 未启用（无 link-local）→ 置 disable_ipv6=0"
+    persist_log "[恢复] ★ 修复 usb0 IPv6"
+
+    # 连续写两次：首次写入常不立即生效
+    echo 0 > "/proc/sys/net/ipv6/conf/$MAIN_WAN_IFACE/disable_ipv6" 2>/dev/null
+    sleep 1
+    echo 0 > "/proc/sys/net/ipv6/conf/$MAIN_WAN_IFACE/disable_ipv6" 2>/dev/null
+    sleep 2
+
+    if ! router_v6_ready; then
+        log "[恢复] 写回 disable_ipv6 后仍无 link-local → 尝试 link down/up"
+        ip link set "$MAIN_WAN_IFACE" down 2>/dev/null
+        sleep 1
+        ip link set "$MAIN_WAN_IFACE" up 2>/dev/null
+        sleep 3
+    fi
+
+    if ! router_v6_ready; then
+        log "[恢复] ✗ usb0 IPv6 仍不可用"
+        return 1
+    fi
+    log "[恢复] ✓ usb0 link-local 已恢复 → 重建 v6 接口"
+    ifdown "$MAIN_WAN_UCI6" >/dev/null 2>&1
+    sleep 3
+    ifup "$MAIN_WAN_UCI6" >/dev/null 2>&1
+    sleep 15
+
+    if ip -6 route show default 2>/dev/null | grep -q "dev $MAIN_WAN_IFACE"; then
+        log "[恢复] ✓ IPv6 已恢复（默认路由重建）"
+        persist_log "[恢复] ✓ IPv6 已恢复"
+        return 0
+    fi
+    log "[恢复] ✗ v6 接口重建后仍无默认路由"
+    return 1
+}
+
+# IPv6 健康检查（按 MAIN_HEAL_INTERVAL 节拍调用，与 v4 自愈共用一个节拍器）
+v6_health_check() {
+    [ "$ROUTER_SELFHEAL" = "1" ] || return 0
+    [ "$MOD_V6_WATCHDOG" = "1" ] || return 0
+    [ "$WAN_MODE" = "main" ] || return 0
+
+    # 已就绪则直接返回（link-local + 全局地址 + 默认路由三者齐备）
+    if router_v6_ready && ip -6 route show default 2>/dev/null | grep -q "dev $MAIN_WAN_IFACE"; then
+        return 0
+    fi
+
+    local now
+    now=$(date +%s)
+    [ $((now - LAST_V6_HEAL)) -ge "$MAIN_HEAL_INTERVAL" ] || return 0
+    LAST_V6_HEAL=$now
+
+    log "★ [IPv6 自愈] 检测到 v6 异常（LLA/全局地址/默认路由缺失）→ 修复"
+    router_v6_recover
+    return 0
+}
+
+# 切换到备线（手机 USB 共享）
+wan_to_backup() {
+    # ★ 守卫：备线设备不存在时直接跳过（2026-09-22 新增）
+    #   原因：本机 usb1（手机 USB 共享）常不存在，原逻辑会做 ifup → 等待 10s → 失败 → 回滚，
+    #   既浪费 10 秒，又刷一堆"备线激活失败"日志，还会短暂动到默认路由。
+    if [ "$BACKUP_GUARD" = "1" ] && ! backup_device_present; then
+        log "★ [WAN] 备线设备 $BACKUP_WAN_IFACE 不存在 → 跳过切换（守卫）"
+        persist_log "★ [WAN] 备线设备不存在 → 跳过切换"
+        return 1
+    fi
+
+    # 演练模式：只评估不执行（用于验证逻辑而不中断网络）
+    if [ "$WAN_FAILOVER_DRYRUN" = "1" ]; then
+        log "★ [演练] 满足切换条件：本应将 WAN 切到备线 ($BACKUP_WAN_IFACE)，已跳过实际切换"
+        persist_log "★ [演练] 满足切换条件（未实际执行）"
+        return 0
+    fi
+
+    log "★ WAN 切换：主用不通 → 拉起备线 ($BACKUP_WAN_IFACE / $BACKUP_WAN_UCI)"
+    persist_log "★ WAN 切换：主用不通 → 拉起备线"
+
+    ifup "$BACKUP_WAN_UCI" >/dev/null 2>&1
+    # netifd 是异步的：轮询等接口拿到地址并抢到默认路由
+    local i=0
+    while [ "$i" -lt "$BACKUP_IFUP_WAIT" ]; do
+        sleep 1
+        backup_wan_active && break
+        i=$((i + 1))
+    done
+
+    if backup_wan_active; then
+        WAN_MODE="backup"
+        log "备线已激活: $(ip -4 -br addr show "$BACKUP_WAN_IFACE" 2>/dev/null | awk '{print $3}')，默认路由已切换"
+        persist_log "备线激活成功（默认路由已切换）"
+        return 0
+    fi
+
+    # 失败回滚：确保主用路由在位，避免出现「无默认路由 = 彻底断网」
+    log "备线激活失败（手机未开启 USB 共享？）→ 回滚，恢复主用路由"
+    persist_log "备线激活失败 → 回滚恢复主用"
+    local gw
+    gw=$(main_wan_gw)
+    if [ -n "$gw" ]; then
+        ip route replace default via "$gw" dev "$MAIN_WAN_IFACE" 2>/dev/null
+    else
+        # ★ 取不到网关时宁可不动，也不装一条经不可达下一跳的默认路由（那会当场断网）
+        log "★ [WAN] 取不到主用网关 → 不改动默认路由"
+        persist_log "★ [WAN] 回滚时取不到主用网关 → 不改动默认路由"
+    fi
+    WAN_MODE="main"
+    return 1
+}
+
+# 切回主用（模组）
+wan_to_main() {
+    # 演练模式：只评估不执行
+    if [ "$WAN_FAILOVER_DRYRUN" = "1" ]; then
+        log "★ [演练] 主用已恢复：本应切回 ($MAIN_WAN_IFACE)，已跳过实际切换"
+        persist_log "★ [演练] 主用已恢复（未实际执行）"
+        return 0
+    fi
+
+    log "★ WAN 切换：主用已恢复 → 切回 ($MAIN_WAN_IFACE)"
+    persist_log "★ WAN 切换：主用已恢复 → 切回"
+
+    ifdown "$BACKUP_WAN_UCI" >/dev/null 2>&1
+    sleep 3
+    # ★ 必须手工补主用默认路由：ifdown 不会自动恢复被 ifup 抢走的默认路由（已实测）
+    # ★ 网关由系统实时自取（DHCP 下发值随运营商重拨变化）
+    local gw
+    gw=$(main_wan_gw)
+    if [ -n "$gw" ]; then
+        ip route replace default via "$gw" dev "$MAIN_WAN_IFACE" 2>/dev/null
+    else
+        log "★ [WAN] 取不到主用网关 → 跳过补路由（等 netifd 自行恢复）"
+    fi
+
+    # 二次确认（ifdown 是异步的，可能随后才清理）
+    if ! ip route show default 2>/dev/null | grep -q "dev $MAIN_WAN_IFACE"; then
+        sleep 2
+        [ -n "$gw" ] && ip route replace default via "$gw" dev "$MAIN_WAN_IFACE" 2>/dev/null
+    fi
+
+    WAN_MODE="main"
+    log "已切回主用链路: $(ip route show default 2>/dev/null | head -1)"
+    persist_log "已切回主用链路"
+}
+
+# 启动时同步真实 WAN 出口状态（脚本重启后不丢状态）
+wan_sync_mode() {
+    if backup_wan_active; then
+        WAN_MODE="backup"
+        log "启动检测：当前处于备线模式（默认路由走 $BACKUP_WAN_IFACE）"
+    else
+        WAN_MODE="main"
+    fi
+}
+
+# WAN 健康检查（由 monitor 每轮调用，内部按 NET_CHECK_INTERVAL 节拍限流）
+# 主用模式：出口不通累计到阈值 → 切备线
+# 备线模式：探测主用是否恢复，连续达标 → 切回
+wan_health_check() {
+    local now_ts left
+    now_ts=$(date +%s)
+
+    [ $((now_ts - LAST_WAN_CHECK)) -ge "$NET_CHECK_INTERVAL" ] || return 0
+    LAST_WAN_CHECK=$now_ts
+
+    # ★ QModem 兼容：锁定/解锁后的静默期内不做 WAN 判定（qmodem 正在重拨，避免误切备线）
+    if qmodem_in_quiet; then
+        log "[兼容] 静默期内（qmodem 重拨中），跳过 WAN 健康检查"
+        return 0
+    fi
+
+    if [ "$WAN_MODE" = "main" ]; then
+        if check_connectivity 1; then
+            NET_FAIL_COUNT=0
+            return 0
+        fi
+        NET_FAIL_COUNT=$((NET_FAIL_COUNT + 1))
+        log "WAN 健康检查：网络不通，累计 $NET_FAIL_COUNT/$NET_FAIL_N"
+        persist_log "WAN 健康检查：网络不通，累计 $NET_FAIL_COUNT/$NET_FAIL_N"
+        if [ "$NET_FAIL_COUNT" -ge "$NET_FAIL_N" ]; then
+            if [ $((now_ts - LAST_WAN_SWITCH)) -ge "$WAN_FAILOVER_COOLDOWN" ]; then
+                if wan_to_backup; then
+                    LAST_WAN_SWITCH=$(date +%s)
+                fi
+                NET_FAIL_COUNT=0
+            else
+                left=$((WAN_FAILOVER_COOLDOWN - (now_ts - LAST_WAN_SWITCH)))
+                log "WAN 切换冷却中（${left}s 后再试）"
+            fi
+        fi
+        return 0
+    fi
+
+    # ---- 备线模式：判定主用是否恢复 ----
+    if main_wan_ok; then
+        MAIN_OK_STREAK=$((MAIN_OK_STREAK + 1))
+        log "主用链路探测：通 ($MAIN_OK_STREAK/$MAIN_RECOVER_N)"
+        if [ "$MAIN_OK_STREAK" -ge "$MAIN_RECOVER_N" ]; then
+            if [ $((now_ts - LAST_WAN_SWITCH)) -ge "$WAN_FAILOVER_COOLDOWN" ]; then
+                wan_to_main
+                LAST_WAN_SWITCH=$(date +%s)
+                MAIN_OK_STREAK=0
+                NET_FAIL_COUNT=0
+            else
+                left=$((WAN_FAILOVER_COOLDOWN - (now_ts - LAST_WAN_SWITCH)))
+                log "WAN 切换冷却中（${left}s 后再试），主用已恢复"
+            fi
+        fi
+    else
+        MAIN_OK_STREAK=0
+        log "主用链路探测：仍不通（备线继续工作）"
+    fi
+}
+
+# ===================== ★ 主用链路独立自愈（2026-09-22 新增） =====================
+# 目的：解决「备线激活后，主用坏了却无人修」的盲区。
+#
+# 背景（真实故障，2026-09-22 实测）：
+#   备线（手机 usb1）激活后默认路由指向备线 → `check_connectivity` 因走备线而**恒为通**
+#   → `handle_data_down` 永远不会被调用 → 主用 usb0 坏了也没人管。
+#   而 `wan_health_check` 只负责「判定主用是否恢复 + 切回」，**不含修复动作**，
+#   且其判据 `main_wan_ok` 曾因加路由失败被掩盖而误报"已恢复"（已修）。
+#   ⇒ 结果：主用长期不通，一直靠手机流量，直到人工干预。
+#
+# 对策：备线模式下，也按节拍主动检查**主用链路本身**，不通则就地修复。
+#   判据分层（与 handle_data_down 一致，但更轻量）：
+#     ① 数据面：usb0 有 IP 且默认路由（metric 优先）指向它
+#     ② tether：路由器能 ping 通模组 usb0 网关
+#     ③ PDP：AT+CGACT? cid=1 活跃
+#   修复顺序：先修最便宜的（接口 → tether → PDP → udhcpc）
+main_wan_selfheal() {
+    [ "$ROUTER_SELFHEAL" = "1" ] || return 0
+    [ "$WAN_MODE" = "backup" ] || return 0
+    [ "$MOD_WAN_FAILOVER" = "1" ] || return 0
+
+    local now
+    now=$(date +%s)
+    [ $((now - LAST_MAIN_HEAL)) -ge "$MAIN_HEAL_INTERVAL" ] || return 0
+    LAST_MAIN_HEAL=$now
+
+    # 主用已完全正常 → 无需修复（切回由 wan_health_check 负责）
+    if main_dataplane_up && modem_tether_up && modem_pdp_active; then
+        return 0
+    fi
+
+    log "★ [主用自愈] 备线工作中，检测到主用链路异常 → 就地修复"
+    persist_log "★ [主用自愈] 开始修复主用"
+
+    # ① 接口配置完整性（被 QModem 删过则先恢复）
+    if ! router_iface_cfg_ok; then
+        router_restore_iface_cfg || log "  [主用自愈] 配置恢复失败"
+    fi
+
+    # ② 数据面：拉起接口
+    if ! main_dataplane_up; then
+        log "  [主用自愈] 数据面未建立 → ifup"
+        ifup "$MAIN_WAN_UCI" >/dev/null 2>&1
+        sleep 8
+        ifup "$MAIN_WAN_UCI6" >/dev/null 2>&1
+        sleep 4
+    fi
+
+    # ③ tether 链路层
+    if ! modem_tether_up; then
+        log "  [主用自愈] tether 不通 → 重置 tether"
+        modem_tether_recover
+        ifup "$MAIN_WAN_UCI" >/dev/null 2>&1
+        sleep 10
+    fi
+
+    # ④ PDP
+    if ! modem_pdp_active; then
+        log "  [主用自愈] PDP 未激活 → 重连"
+        modem_pdp_reconnect
+        ifup "$MAIN_WAN_UCI" >/dev/null 2>&1
+        sleep 8
+    fi
+
+    # ⑤ udhcpc（仍无地址时）
+    if ! main_dataplane_up; then
+        log "  [主用自愈] 仍无地址 → 重启 udhcpc"
+        router_restart_udhcpc
+    fi
+
+    if main_dataplane_up && modem_tether_up; then
+        log "  [主用自愈] ✓ 主用链路已修复"
+        persist_log "  [主用自愈] ✓ 修复成功"
+    else
+        log "  [主用自愈] ✗ 本轮修复未成功，下轮再试"
+        persist_log "  [主用自愈] ✗ 本轮未成功"
+    fi
+    return 0
+}
+
+# ===================== 网络状态判定 =====================
+# 返回值：0=正常   1=真实弱信号   2=数据不可用（取数失败/字段异常）
+#         3=哨兵值（模组测量无效，需结合连通性才能定性）
+#         ★ 2/3 均不可直接切换；2 累计超限才切，3 需先过连通性测试
+# 取数顺序：HTTP API → AT 备用通道（由 read_signal 内部完成）
+check_network() {
+    local token="$1"
+    local line src network_type band pci rsrp verdict
+
+    line=$(read_signal "$token")
+    if [ -z "$line" ]; then
+        INVALID_REASON="HTTP/AT 两通道均取数失败"
+        log "$INVALID_REASON"
+        return 2
+    fi
+
+    src=$(printf '%s'  "$line" | cut -d'|' -f1)
+    network_type=$(printf '%s' "$line" | cut -d'|' -f2)
+    band=$(printf '%s'  "$line" | cut -d'|' -f3)
+    arfcn=$(printf '%s' "$line" | cut -d'|' -f4)
+    pci=$(printf '%s'   "$line" | cut -d'|' -f5)
+    rsrp=$(printf '%s'  "$line" | cut -d'|' -f6)
+
+    if [ "$network_type" != "5G NR" ]; then
+        INVALID_REASON="网络类型无效($network_type, 源=$src)"
+        log "$INVALID_REASON"
+        return 2
+    fi
+    case "$band" in
+        [nN]*) ;;
+        *) INVALID_REASON="频段无效($band, 源=$src)"; log "$INVALID_REASON"; return 2 ;;
+    esac
+    if [ -z "$pci" ] || [ "$pci" = "0" ]; then
+        INVALID_REASON="PCI 无效($pci, 源=$src)"
+        log "$INVALID_REASON"
+        return 2
+    fi
+
+    CURRENT_PCI="$pci"
+    CURRENT_SOURCE="$src"
+    CURRENT_BAND="$band"
+    CURRENT_ARFCN="$arfcn"
+
+    if [ -z "$rsrp" ] || [ "$rsrp" = "0.00" ] || [ "$rsrp" = "0" ]; then
+        INVALID_REASON="RSRP 缺失(源=$src)"
+        log "$INVALID_REASON"
+        return 2
+    fi
+
+    # 三态判定：invalid(哨兵/超范围) / poor(真实偏弱) / ok(正常)
+    # 用 awk 做浮点比较，避免 jq/busybox test 的行为差异
+    verdict=$(awk -v r="$rsrp" -v sent="$RSRP_SENTINEL" -v floor="$RSRP_INVALID_FLOOR" -v thr="$RSRP_THRESHOLD" 'BEGIN {
+        if (r == sent || r <= floor)  print "invalid";
+        else if (r < thr)             print "poor";
+        else                          print "ok";
+    }')
+
+    case "$verdict" in
+        invalid)
+            INVALID_REASON="RSRP 哨兵/超范围($rsrp, 源=$src)"
+            log "$INVALID_REASON —— 测量无效，待连通性判定"
+            return 3
+            ;;
+        poor)
+            CURRENT_RSRP="$rsrp"
+            log "RSRP 过低 ($rsrp dBm < $RSRP_THRESHOLD, 源=$src)"
+            return 1
+            ;;
+        *)
+            CURRENT_RSRP="$rsrp"
+            log "网络正常[$src] - 频段: $band, PCI: $pci, RSRP: $rsrp dBm"
+            return 0
+            ;;
+    esac
+}
+
+# ===================== ★ 模块3：扫描择优（2026-09-22 新增）=====================
+# 目标：切换 PCI 失败后 → 解锁 → 扫描同频段邻区 → 锁定 RSRP 最佳者
+#
+# 命令选型（均经 2026-09-22 实测）：
+#   ✅ AT+QNWLOCK="common/5g",0                     解锁（不断 PDP）
+#   ✅ AT+QENG="neighbourcell"                      扫描邻区（不断网，可反复调用）
+#   ✅ AT+QNWLOCK="common/5g",1,<arfcn>,<pci>       锁定（不断 PDP）
+#   ❌ AT+QSCAN=1 / AT+SPENGMD=0,14,0 / AT+SPCELLMEAS=1   ← 实测打断 PDP，严禁使用
+#
+# 邻区响应格式（实测）：
+#   +QENG: "neighbourcell","NR",<arfcn>,<pci>,<rsrp>,<rsrq>,<sinr>,-,<srxlev>
+#   +QENG: "neighbourcell","LTE",<earfcn>,<pcid>,<rsrq>,<rsrp>,<rssi>,<sinr>,...
+#   ⚠ NR 的 rsrp 是**第 5 字段**，LTE 是**第 6 字段**（顺序不同，必须分开解析）
+
+# QNWLOCK 解锁
+# 返回：0=成功   1=失败
+at_qnwlock_unlock() {
+    local resp
+    log "[扫描] QNWLOCK 解锁 ($SCAN_SCOPE)"
+    resp=$(at_cmd "AT+QNWLOCK=\"$SCAN_SCOPE\",0" 2>/dev/null)
+    printf '%s' "$resp" | grep -qE 'OK' && return 0
+    log "[扫描] 解锁响应异常: $(printf '%s' "$resp" | tr '\n' ' ' | cut -c1-60)"
+    return 1
+}
+
+# QNWLOCK 锁定指定 arfcn+pci
+# 返回：0=成功   1=失败
+at_qnwlock_lock() {
+    local arfcn="$1" pci="$2" resp
+    log "[扫描] QNWLOCK 锁定 arfcn=$arfcn pci=$pci ($SCAN_SCOPE)"
+    resp=$(at_cmd "AT+QNWLOCK=\"$SCAN_SCOPE\",1,$arfcn,$pci" 2>/dev/null)
+    printf '%s' "$resp" | grep -qE 'OK' && return 0
+    log "[扫描] 锁定响应异常: $(printf '%s' "$resp" | tr '\n' ' ' | cut -c1-60)"
+    return 1
+}
+
+# 查询 QNWLOCK 当前锁定（输出 "arfcn,pci"，未锁定则空）
+at_qnwlock_query() {
+    local resp line
+    resp=$(at_cmd "AT+QNWLOCK=\"$SCAN_SCOPE\"" 2>/dev/null)
+    line=$(printf '%s' "$resp" | grep '+QNWLOCK:' | head -n 1)
+    [ -n "$line" ] || return 1
+    # 形如 +QNWLOCK: "common/5g",633984,209  →  取后两字段
+    printf '%s' "$line" | sed 's/.*"\([^"]*\)"[[:space:]]*,//' | tr -d '\r' | cut -d',' -f1-2
+    return 0
+}
+
+# 扫描邻区（多次取并集，输出 "type|arfcn|pci|rsrp" 行）
+# 原因：单次 AT+QENG="neighbourcell" 常只返回 1~2 条，多次调用可拿到更全的列表
+scan_neighbor_cells() {
+    local i raw line type arfcn pci rsrp n=0
+    : > /tmp/cm_neighbors.txt
+    i=0
+    while [ "$i" -lt "$SCAN_MEAS_TIMES" ]; do
+        raw=$(at_cmd 'AT+QENG="neighbourcell"' 2>/dev/null)
+        printf '%s\n' "$raw" | while IFS= read -r line; do
+            case "$line" in
+                *'+QENG:'*'neighbourcell'*) ;;
+                *) continue ;;
+            esac
+            # 去掉前缀与引号，统一为逗号分隔
+            line=$(printf '%s' "$line" | sed 's/.*+QENG:[[:space:]]*//; s/"//g; s/\r//g')
+            type=$(printf '%s' "$line" | cut -d',' -f2)
+            case "$type" in
+                NR)
+                    arfcn=$(printf '%s' "$line" | cut -d',' -f3)
+                    pci=$(printf '%s' "$line" | cut -d',' -f4)
+                    rsrp=$(printf '%s' "$line" | cut -d',' -f5)
+                    ;;
+                LTE)
+                    # LTE: "neighbourcell","LTE",<earfcn>,<pcid>,<rsrq>,<rsrp>,...
+                    arfcn=$(printf '%s' "$line" | cut -d',' -f3)
+                    pci=$(printf '%s' "$line" | cut -d',' -f4)
+                    rsrp=$(printf '%s' "$line" | cut -d',' -f6)
+                    ;;
+                *) continue ;;
+            esac
+            # 数值校验
+            case "$arfcn" in ''|*[!0-9]*) continue ;; esac
+            case "$pci" in ''|*[!0-9]*) continue ;; esac
+            case "$rsrp" in ''|*[!0-9-]*) continue ;; esac
+            [ "$pci" -gt 0 ] 2>/dev/null || continue
+            [ "$arfcn" -gt 0 ] 2>/dev/null || continue
+            printf '%s|%s|%s|%s\n' "$type" "$arfcn" "$pci" "$rsrp" >> /tmp/cm_neighbors.txt
+        done
+        i=$((i + 1))
+        [ "$i" -lt "$SCAN_MEAS_TIMES" ] && sleep "$SCAN_MEAS_GAP"
+    done
+    n=$(wc -l < /tmp/cm_neighbors.txt 2>/dev/null)
+    log "[扫描] 邻区原始记录 $n 条"
+    return 0
+}
+
+# 从扫描结果中择优，输出**候选列表**（按 RSRP 从好到差排序，每行 "arfcn|pci|rsrp"）
+# ⚠ 必须输出列表而非单个：实测存在「锁定成功但无法驻留」的小区（幻影/拥塞小区），
+#   必须逐个尝试 + 每个都验证数据是否真通。
+# ⚠ 排序必须在 awk 内完成：本机 busybox sort **不支持 -t/-k**
+#   （`Usage: sort [-nru] [FILE]...`），用 `sort -t'|' -k3,3nr` 会被静默忽略 → 排序失效。
+# 返回：0=有候选   1=无候选
+pick_best_neighbors() {
+    local cur_band="$1"
+    local n
+
+    [ -s /tmp/cm_neighbors.txt ] || return 1
+
+    awk -F'|' -v curband="$cur_band" \
+        -v minrsrp="$SCAN_MIN_RSRP" -v sameband="$SCAN_SAME_BAND_ONLY" '
+        function nr_band_of(arfcn) {
+            # NR-ARFCN → band（覆盖本机支持的常用频段，够用即可）
+            if (arfcn >= 123400 && arfcn <= 130400) return "78";   # n78
+            if (arfcn >= 620000 && arfcn <= 680000) return "78";
+            if (arfcn >= 499200 && arfcn <= 537999) return "41";   # n41
+            if (arfcn >= 143400 && arfcn <= 145600) return "79";   # n79
+            if (arfcn >= 151600 && arfcn <= 160600) return "79";
+            if (arfcn >= 285400 && arfcn <= 286400) return "28";   # n28
+            if (arfcn >= 158200 && arfcn <= 164200) return "77";   # n77
+            return "?";
+        }
+        {
+            type=$1; arfcn=$2; pci=$3; rsrp=$4;
+            if (rsrp == "" || rsrp + 0 < minrsrp + 0) next;
+            if (sameband == "1" && curband != "") {
+                if (type == "NR") {
+                    b = nr_band_of(arfcn + 0);
+                    if (b != curband) next;
+                }
+            }
+            key = arfcn "_" pci;
+            if (!(key in seen) || rsrp + 0 > seen[key] + 0) {
+                seen[key] = rsrp + 0;
+                store[key] = arfcn "|" pci "|" rsrp;
+            }
+        }
+        END {
+            # 选择排序：按 RSRP 降序（候选 ≤16 个，O(n²) 可忽略）
+            cnt = 0;
+            for (k in store) { arr[cnt] = store[k]; cnt++; }
+            for (i = 0; i < cnt; i++) {
+                max = i;
+                split(arr[i], mi, "|");
+                for (j = i + 1; j < cnt; j++) {
+                    split(arr[j], mj, "|");
+                    if (mj[3] + 0 > mi[3] + 0) { max = j; mi[3] = mj[3]; }
+                }
+                if (max != i) { t = arr[i]; arr[i] = arr[max]; arr[max] = t; }
+            }
+            for (i = 0; i < cnt; i++) print arr[i];
+        }
+    ' /tmp/cm_neighbors.txt 2>/dev/null
+    return 0
+}
+
+# 验证「锁定后数据是否真的通」——这是本模块最关键的一步
+# 返回：0=数据可用   1=不可用
+# ⚠ 实测教训（2026-09-22）：锁到幻影小区 pci=828 后，AT+QNWLOCK 显示锁定成功、
+#   AT+CGACT 仍为 1,1，但 ping 100% 丢包 → 只看 AT 状态无法发现，必须实测数据面。
+verify_data_ok() {
+    local i=0
+    while [ "$i" -lt "$SCAN_VERIFY_TRIES" ]; do
+        sleep "$SCAN_VERIFY_WAIT"
+        if check_connectivity 1; then
+            return 0
+        fi
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# 扫描择优主流程：解锁 → 扫描 → 逐个候选尝试 → 锁定并验证数据 → 失败则恢复原小区
+# 返回：0=已锁定到数据可用的更优小区   1=失败（已尝试恢复原状）
+scan_and_lock_best() {
+    local cur_band="$1" cur_rsrp="$2" cur_arfcn="$3" cur_pci="$4"
+    local cand_list total idx best_arfcn best_pci best_rsrp gain
+    local ok=0
+
+    log "[扫描] ★ 开始扫描择优（当前 band=$cur_band arfcn=$cur_arfcn pci=${cur_pci:-?} rsrp=${cur_rsrp:-?}）"
+    persist_log "[扫描] 扫描择优开始"
+
+    # 1) 解锁（实测不断 PDP、不断网；同时清掉历史 QNWLOCK 规则）
+    #    ⚠ QNWLOCK 的 ,1,... 是**追加**语义，不清空会出现多条规则并存
+    at_qnwlock_unlock || { log "[扫描] 解锁失败，放弃"; return 1; }
+
+    # 2) 等模组自由重选（解锁后模组会自选小区，通常是可用的）
+    sleep "$SCAN_SETTLE"
+
+    # 3) 扫描邻区（多次取并集）
+    scan_neighbor_cells
+
+    # 4) 择优（取候选列表，按 RSRP 降序）
+    pick_best_neighbors "$cur_band" > /tmp/cm_candidates.txt
+
+    # 4b) ★ 候选为空时再等一轮重扫（实测：解锁初期邻区测量常未完成 → 返回 0~1 条）
+    if [ ! -s /tmp/cm_candidates.txt ] && [ "$SCAN_EMPTY_RETRY" = "1" ]; then
+        log "[扫描] 首轮无候选 → 额外等待 ${SCAN_EMPTY_WAIT}s 后重扫"
+        sleep "$SCAN_EMPTY_WAIT"
+        scan_neighbor_cells
+        pick_best_neighbors "$cur_band" > /tmp/cm_candidates.txt
+    fi
+
+    if [ ! -s /tmp/cm_candidates.txt ]; then
+        log "[扫描] 无满足条件的邻区 → 保持解锁态（模组已自选小区）"
+        persist_log "[扫描] 无候选，保持解锁态"
+        LAST_SCAN_TIME=$(date +%s)
+        # 解锁态本身就是一种"恢复"：若此刻数据已通，算成功
+        if verify_data_ok; then
+            log "[扫描] ✓ 解锁后模组自选小区数据可用 → 保持解锁"
+            persist_log "[扫描] ✓ 解锁后数据可用（保持解锁）"
+            LAST_PCI_SWITCH=$(date +%s)
+            return 0
+        fi
+        log "[扫描] ✗ 解锁后数据仍不通且无候选 → 交由下一层处理"
+        persist_log "[扫描] ✗ 解锁后数据不通且无候选"
+        return 1
+    fi
+
+    total=$(wc -l < /tmp/cm_candidates.txt)
+    log "[扫描] 候选列表（$total 个，按 RSRP 降序）:"
+    idx=0
+    while IFS='|' read -r _a _p _r; do
+        idx=$((idx + 1))
+        log "  [$idx] arfcn=$_a pci=$_p rsrp=$_r"
+    done < /tmp/cm_candidates.txt
+
+    # 5) 逐个候选尝试：锁定 → 验证数据
+    #    跳过当前 PCI（没必要重锁同一个）
+    idx=0
+    while IFS='|' read -r best_arfcn best_pci best_rsrp; do
+        idx=$((idx + 1))
+        [ -n "$best_pci" ] || continue
+        if [ -n "$cur_pci" ] && [ "$best_pci" = "$cur_pci" ] && [ "$best_arfcn" = "$cur_arfcn" ]; then
+            log "[扫描] [$idx] pci=$best_pci 即当前小区 → 跳过"
+            continue
+        fi
+
+        # 增益判定（仅对第 1 个候选做提示，后续候选是"补救性尝试"）
+        if [ "$idx" -eq 1 ] && [ -n "$cur_rsrp" ] && [ "$cur_rsrp" != "0" ]; then
+            gain=$(awk -v a="$best_rsrp" -v b="$cur_rsrp" 'BEGIN { printf "%d", a - b }')
+            log "[扫描] [$idx] 最佳候选 pci=$best_pci rsrp=$best_rsrp（比当前好 ${gain}dB）"
+            if [ "$gain" -lt "$SCAN_BEST_MARGIN" ]; then
+                log "[扫描] [$idx] 增益不足 ${gain}dB < ${SCAN_BEST_MARGIN}dB → 不重锁，保持解锁态"
+                persist_log "[扫描] 增益不足，保持解锁态"
+                LAST_SCAN_TIME=$(date +%s)
+                if verify_data_ok; then
+                    log "[扫描] ✓ 解锁态数据可用 → 完成"
+                    LAST_PCI_SWITCH=$(date +%s)
+                    return 0
+                fi
+                # ★ 解锁态数据也不通 → 继续尝试候选（增益不足也值得试，属于补救）
+                log "[扫描] 解锁态数据不通 → 忽略增益门槛，继续尝试候选"
+            fi
+        fi
+
+        log "[扫描] [$idx/$total] 尝试锁定 arfcn=$best_arfcn pci=$best_pci (rsrp=$best_rsrp)"
+        # 每次锁定前先解锁（避免规则叠加）
+        at_qnwlock_unlock >/dev/null 2>&1
+        sleep 3
+        if ! at_qnwlock_lock "$best_arfcn" "$best_pci"; then
+            log "[扫描] [$idx] 锁定命令失败 → 试下一个"
+            continue
+        fi
+        sleep "$SCAN_LOCK_SETTLE"
+
+        if verify_data_ok; then
+            log "[扫描] ✓ [$idx] 锁定 pci=$best_pci 后数据可用 → 完成"
+            persist_log "[扫描] ✓ 锁定 pci=$best_pci 且数据可用"
+            LAST_SCAN_TIME=$(date +%s)
+            LAST_PCI_SWITCH=$(date +%s)
+            ok=1
+            break
+        fi
+        log "[扫描] ✗ [$idx] 锁定 pci=$best_pci 后数据仍不通（疑似幻影/不可驻留小区）→ 试下一个"
+        persist_log "[扫描] ✗ pci=$best_pci 数据不通"
+    done < /tmp/cm_candidates.txt
+
+    if [ "$ok" = "1" ]; then
+        return 0
+    fi
+
+    # 6) 全部候选都失败 → 恢复原小区（或保持解锁让模组自选）
+    log "[扫描] 所有候选均不可用 → 恢复原小区（arfcn=${cur_arfcn:-$DEFAULT_ARFCN} pci=${cur_pci:-$PCI_1}）"
+    persist_log "[扫描] 所有候选失败，恢复原小区"
+    at_qnwlock_unlock >/dev/null 2>&1
+    sleep 3
+    if [ -n "$cur_arfcn" ] && [ -n "$cur_pci" ]; then
+        at_qnwlock_lock "$cur_arfcn" "$cur_pci" >/dev/null 2>&1
+    fi
+    LAST_SCAN_TIME=$(date +%s)
+    LAST_PCI_SWITCH=$(date +%s)
+    return 1
+}
+
+# ===================== 小区锁定：按 LOCK_SOURCE 定优先级 =====================
+http_lock_cell() {
+    local token="$1" pci="$2" resp success
+    [ "$HTTP_ENABLE" = "1" ] || return 1
+    [ -n "$token" ] || token=$(login)
+    [ -n "$token" ] || return 1
+    resp=$(curl $CURL_OPTS -X POST "$BASE_URL/api/lock_cell" -H "Authorization: Bearer $token" -H 'Content-Type: application/json' -d "{\"technology\":\"$TECHNOLOGY\",\"arfcn\":\"$DEFAULT_ARFCN\",\"pci\":\"$pci\"}")
+    success=$(printf '%s' "$resp" | jq -r '.Data.success // false' 2>/dev/null)
+    [ "$success" = "true" ] || return 1
+    log "锁定请求成功(HTTP): PCI=$pci"
+    return 0
+}
+
+lock_cell() {
+    local token="$1" pci="$2" order
+    if [ "$LOCK_SOURCE" = "AT" ]; then order="at http"; else order="http at"; fi
+
+    for src in $order; do
+        case "$src" in
+            at)   [ "$AT_ENABLE" = "1" ] && at_lock_cell "$pci" && return 0 ;;
+            http) http_lock_cell "$token" "$pci" && return 0 ;;
+        esac
+    done
+
+    log "锁定小区失败 (PCI=$pci): 所有通道均未成功"
+    return 1
+}
+
+wait_for_lock() {
+    local token="$1" target_pci="$2" max_attempts=3 interval=5 attempt=1
+    local line network_type band pci
+    while [ $attempt -le $max_attempts ]; do
+        log "验证锁定 PCI $target_pci，第 $attempt 次尝试..."
+        line=$(read_signal "$token")
+        network_type=$(printf '%s' "$line" | cut -d'|' -f2)
+        band=$(printf '%s' "$line" | cut -d'|' -f3)
+        pci=$(printf '%s' "$line" | cut -d'|' -f5)
+        if [ "$network_type" = "5G NR" ] && [ -n "$band" ] && [ "$band" != "B0" ]; then
+            case "$band" in
+                [nN]*)
+                    if [ "$pci" = "$target_pci" ]; then
+                        log "验证成功：已锁定到 PCI $target_pci"
+                        persist_log "成功锁定到 PCI $target_pci (频段 $band)"
+                        return 0
+                    else
+                        log "当前 PCI=$pci，不等于目标 $target_pci"
+                    fi
+                    ;;
+                *) log "频段无效: $band" ;;
+            esac
+        else
+            log "当前网络无效: $network_type, 频段 $band, PCI $pci"
+        fi
+        sleep $interval
+        attempt=$((attempt+1))
+    done
+    log "验证失败：未锁定到 PCI $target_pci"
+    persist_log "验证失败：未能锁定到 PCI $target_pci"
+    return 1
+}
+
+# ===================== 数据不通时的分层决策（2026-09-22 新增） =====================
+# ★ 背景（用户实测问题）：
+#   原脚本中"数据不通"只有两条无效出路：切备线（备线不存在）与请求重拨（qmodem_network
+#   已禁用 → 空调用）。而**真正的病因是锁死在无业务的小区**（如 PCI 235 无信号），
+#   此时模组仍能报出该 PCI 的 RSRP → check_network 返回 0 → 脚本以为一切正常。
+#
+# ★ 分层判据（自底向上，先修便宜的）：
+#   层1 数据面未建立（usb0 无 IP / 无默认路由）→ 恢复模组（ifup / PDP 重连）
+#   层2 模组不在线                            → 恢复模组（同上）
+#   层3 数据面正常但数据不通（能读到有效信号）→ ★ 切 PCI（本次新增的核心）
+#   层4 层1~3 尝试后仍不通且已超次数         → 升级备线（受 BACKUP_GUARD 守卫）
+#
+# 调用时机：monitor 主循环中 check_connectivity 失败时
+# 返回：0=已采取动作   1=无可用动作
+handle_data_down() {
+    local token="$1" now_ts action_taken=0
+    local dataplane_ok=1 pdp_ok=1 tether_ok=1
+
+    log "★ [决策] 数据不通 → 分层诊断"
+    persist_log "★ [决策] 数据不通 → 分层诊断"
+
+    main_dataplane_up || dataplane_ok=0
+    # ★ 2026-09-22：PDP 活跃性是比「usb0 有无 IP」更本质的判据。
+    #   NAT 模式下 usb0 地址由固件 connman tether 分配，PDP 去激活后地址与默认路由
+    #   仍然保留 → 只看 dataplane 会把「模组没拨号」误判成「数据面正常」。
+    modem_pdp_active || pdp_ok=0
+    # ★ 2026-09-22：tether 数据链路层判据（唯一能发现"模组内部全正常但主机侧不通"的手段）
+    modem_tether_up || tether_ok=0
+
+    # ---- 层1：数据面是否建立（含 PDP 活跃性）----
+    if [ "$dataplane_ok" = "0" ] || [ "$pdp_ok" = "0" ]; then
+        if [ "$dataplane_ok" = "0" ]; then
+            log "  [层1] 数据面未建立（usb0 无 IP 或无默认路由）"
+        else
+            log "  [层1] ★ 数据面看似正常但 PDP 已去激活（usb0 地址是固件残留）"
+        fi
+        if [ "$MODULE_RECOVER_COUNT" -lt "$MODULE_RECOVER_MAX" ]; then
+            MODULE_RECOVER_COUNT=$((MODULE_RECOVER_COUNT + 1))
+            log "  [层1] 恢复模组数据面（第 $MODULE_RECOVER_COUNT/$MODULE_RECOVER_MAX 次）"
+            if [ "$dataplane_ok" = "0" ]; then
+                recover_modem_dataplane
+            else
+                # 数据面在、只是没拨号 → 直接请模组重连 PDP（更短路径）
+                modem_pdp_reconnect && { LAST_PCI_SWITCH=$(date +%s); return 0; }
+            fi
+            return 0
+        fi
+        log "  [层1] 恢复已尝试 $MODULE_RECOVER_COUNT 次，升级到下一层"
+    fi
+
+    # ---- 层1.5：★ tether 数据链路层（2026-09-22 新增，本次真实故障的根因层）----
+    #   判据：路由器 ping 不通模组 usb0 网关（$MODEM_TETHER_GW）
+    #   特征：模组侧 Powered/Tethering/监听:67/usb0 地址**全部正常**，PDP 也活跃，
+    #         但路由器 udhcpc 发 DISCOVER 无响应、ARP 为空 → 纯链路层失效。
+    #   手段：connmanctl tether gadget off → enable gadget → tether on（实测秒级恢复）
+    if [ "$tether_ok" = "0" ]; then
+        log "  [层1.5] ★ tether 链路不通（ping $MODEM_TETHER_GW 失败）"
+        if [ "$MODULE_RECOVER_COUNT" -lt "$MODULE_RECOVER_MAX" ]; then
+            MODULE_RECOVER_COUNT=$((MODULE_RECOVER_COUNT + 1))
+            log "  [层1.5] 重置模组 tether（第 $MODULE_RECOVER_COUNT/$MODULE_RECOVER_MAX 次）"
+            if modem_tether_recover; then
+                # tether 恢复后，路由器侧接口需要重新拉起来拿地址
+                log "  [层1.5] tether 已恢复 → 重新拉起主用接口"
+                ifup "$MAIN_WAN_UCI" >/dev/null 2>&1
+                sleep 10
+                if main_dataplane_up; then
+                    log "  [层1.5] ✓ 接口已拿回地址"
+                else
+                    log "  [层1.5] 接口仍无地址 → 重启 udhcpc"
+                    router_restart_udhcpc
+                fi
+                return 0
+            fi
+            log "  [层1.5] tether 恢复失败 → 升级到下一层"
+        else
+            log "  [层1.5] tether 恢复已尝试 $MODULE_RECOVER_COUNT 次，升级到下一层"
+        fi
+    fi
+
+    # ---- 层2：模组是否在线 ----
+    if [ "$MODULE_ONLINE" != "1" ]; then
+        log "  [层2] 模组不在线"
+        if [ "$MODULE_RECOVER_COUNT" -lt "$MODULE_RECOVER_MAX" ]; then
+            MODULE_RECOVER_COUNT=$((MODULE_RECOVER_COUNT + 1))
+            recover_modem_dataplane
+            return 0
+        fi
+    fi
+
+    # ---- 层3：数据面正常但不通 → 切 PCI（核心）----
+    #   ⚠ 数据面未建立时切 PCI 无意义（切了也没路可走）→ 直接跳过，交给层4
+    if [ "$dataplane_ok" = "1" ] && [ "$tether_ok" = "1" ] && { [ "$MOD_SIGNAL_MONITOR" = "1" ] || [ "$MOD_PCI_SWITCH" = "1" ]; }; then
+        if [ -n "$CURRENT_PCI" ] && [ "$CURRENT_PCI" != "0" ]; then
+            now_ts=$(date +%s)
+            if [ $((now_ts - LAST_PCI_SWITCH)) -lt "$PCI_SWITCH_COOLDOWN" ]; then
+                log "  [层3] PCI 切换冷却中（$((PCI_SWITCH_COOLDOWN - (now_ts - LAST_PCI_SWITCH)))s 后再试）"
+            elif [ "$MOD_PCI_SWITCH" = "1" ]; then
+                log "  [层3] 数据面正常 + 信号可读（PCI=$CURRENT_PCI RSRP=${CURRENT_RSRP:-?}）→ 切 PCI"
+                persist_log "  [层3] 数据面正常但不通 → 切换 PCI（当前 $CURRENT_PCI）"
+                if do_switch "$token"; then
+                    LAST_PCI_SWITCH=$(date +%s)
+                    return 0
+                fi
+                log "  [层3] 切换未成功"
+                LAST_PCI_SWITCH=$(date +%s)   # 失败也计入冷却，避免连续轰炸
+                action_taken=1
+            else
+                log "  [层3] MOD_PCI_SWITCH=0，跳过 PCI 切换"
+            fi
+        else
+            log "  [层3] 无有效 PCI（取数异常）→ 无法切换"
+        fi
+    fi
+
+    # ---- 层3.5：★ 扫描择优（2026-09-22 新增）----
+    #   触发条件：层3 切换失败/冷却中 + 模块3 已启用
+    #   逻辑：解锁 → 扫描同频段邻区 → 锁定 RSRP 最佳者
+    #   实测依据：AT+QNWLOCK 与 AT+QENG="neighbourcell" 均不断 PDP/不断网
+    if [ "$MOD_PCI_SCAN" = "1" ] && [ "$dataplane_ok" = "1" ] && [ "$tether_ok" = "1" ]; then
+        now_ts=$(date +%s)
+        if [ $((now_ts - LAST_SCAN_TIME)) -lt "$PCI_SWITCH_COOLDOWN" ]; then
+            log "  [层3.5] 扫描择优冷却中（$((PCI_SWITCH_COOLDOWN - (now_ts - LAST_SCAN_TIME)))s 后再试）"
+        elif [ "$SCAN_ATTEMPT_COUNT" -ge "$MODULE_RECOVER_MAX" ]; then
+            log "  [层3.5] 扫描择优已尝试 $SCAN_ATTEMPT_COUNT 次 → 不再尝试"
+        else
+            SCAN_ATTEMPT_COUNT=$((SCAN_ATTEMPT_COUNT + 1))
+            log "  [层3.5] ★ 触发扫描择优（第 $SCAN_ATTEMPT_COUNT/$MODULE_RECOVER_MAX 次）"
+            # 当前 band 形如 "N78"，去掉 N 前缀用于 awk 比对
+            _cur_band=$(printf '%s' "$CURRENT_BAND" | sed 's/^[nN]//')
+            if scan_and_lock_best "$_cur_band" "$CURRENT_RSRP" "$CURRENT_ARFCN" "$CURRENT_PCI"; then
+                action_taken=1
+                return 0
+            fi
+            log "  [层3.5] 扫描择优未成功"
+            LAST_SCAN_TIME=$(date +%s)   # 失败也计入冷却
+            action_taken=1
+        fi
+    fi
+
+    # ---- 层4：升级备线 ----
+    if [ "$MOD_WAN_FAILOVER" = "1" ] && [ "$WAN_MODE" = "main" ]; then
+        now_ts=$(date +%s)
+        if [ $((now_ts - LAST_WAN_SWITCH)) -ge "$WAN_FAILOVER_COOLDOWN" ]; then
+            log "  [层4] 层1~3 未恢复 → 升级备线"
+            if wan_to_backup; then
+                LAST_WAN_SWITCH=$(date +%s)
+                return 0
+            fi
+            # wan_to_backup 失败（含守卫跳过）也计入冷却，避免反复尝试
+            LAST_WAN_SWITCH=$(date +%s)
+        else
+            log "  [层4] 备线切换冷却中（$((WAN_FAILOVER_COOLDOWN - (now_ts - LAST_WAN_SWITCH)))s 后再试）"
+        fi
+    fi
+
+    [ "$action_taken" = "1" ] && return 0
+    log "  [决策] 无可用的恢复动作"
+    return 1
+}
+
+do_switch() {
+    local token="$1" target_pci="" fallback_pci=""
+    local weak_signal_info=""
+
+    # ★ 模块开关（2026-09-22）：MOD_PCI_SWITCH=0 时禁止一切 PCI 切换动作
+    #   统一在此拦截，避免遗漏各调用点（含内部 handle_lock_failure 路径）
+    if [ "$MOD_PCI_SWITCH" != "1" ]; then
+        log "[模块] PCI 切换已禁用（MOD_PCI_SWITCH=0），跳过切换"
+        return 1
+    fi
+
+    # ★ 掉线保护：模组离线时切换必然是白费，直接跳过（避免刷屏与无效耗时）
+    if [ "$MODULE_ONLINE" != "1" ]; then
+        log "模组离线，跳过本次切换尝试"
+        return 1
+    fi
+
+    # 构建弱信号信息
+    if [ -n "$CURRENT_RSRP" ] && [ "$CURRENT_RSRP" != "0.00" ] && [ "$CURRENT_RSRP" != "0" ]; then
+        weak_signal_info=" (当前信号: ${CURRENT_RSRP}dBm，阈值: ${RSRP_THRESHOLD}dBm)"
+    fi
+    
+    if [ -z "$CURRENT_PCI" ] || [ "$CURRENT_PCI" = "0" ]; then
+        target_pci="$PCI_1"; fallback_pci="$PCI_2"
+    elif [ "$CURRENT_PCI" = "$PCI_1" ]; then
+        target_pci="$PCI_2"; fallback_pci="$PCI_1"
+    elif [ "$CURRENT_PCI" = "$PCI_2" ]; then
+        target_pci="$PCI_1"; fallback_pci="$PCI_2"
+    else
+        target_pci="$PCI_1"; fallback_pci="$PCI_2"
+    fi
+    
+    # 写入调试日志
+    write_switch_debug_log
+    
+    # ★ 措辞中立化：do_switch 现由「真实弱信号」或「连续取数失败判定失联」两条路径触发
+    log "触发小区切换: 从 PCI ${CURRENT_PCI:-未知} 切换到 $target_pci$weak_signal_info"
+    persist_log "触发小区切换: 从 PCI ${CURRENT_PCI:-未知} 切换到 $target_pci$weak_signal_info"
+
+    # 尝试锁定目标
+    if lock_cell "$token" "$target_pci"; then
+        if wait_for_lock "$token" "$target_pci"; then
+            reset_fail_count
+            log "成功切换到 $target_pci"
+            persist_log "成功切换到 $target_pci"
+            return 0
+        else
+            handle_lock_failure "$token"
+        fi
+    else
+        handle_lock_failure "$token"
+    fi
+
+    # 尝试备选
+    log "切换到 $target_pci 失败，尝试备选 $fallback_pci"
+    persist_log "切换到 $target_pci 失败，尝试备选 $fallback_pci"
+    if lock_cell "$token" "$fallback_pci"; then
+        if wait_for_lock "$token" "$fallback_pci"; then
+            reset_fail_count
+            log "成功切换到备选 $fallback_pci"
+            persist_log "成功切换到备选 $fallback_pci"
+            return 0
+        else
+            handle_lock_failure "$token"
+        fi
+    else
+        handle_lock_failure "$token"
+    fi
+
+    log "所有切换尝试均失败"
+    persist_log "所有切换尝试均失败"
+    return 1
+}
+
+# 每小时切换到209
+timed_switch_to_209() {
+    local token="$1"
+    local current_hour=$(date +%H)
+    [ "$LAST_TIMED_SWITCH_HOUR" = "$current_hour" ] && return
+
+    # 获取当前 PCI（HTTP 优先，AT 兜底）
+    local line current_pci
+    line=$(read_signal "$token")
+    current_pci=$(printf '%s' "$line" | cut -d'|' -f5)
+    if [ -z "$current_pci" ]; then
+        log "每小时任务：取不到当前 PCI，稍后重试"
+        return
+    fi
+    if [ "$current_pci" = "$PCI_1" ]; then
+        log "每小时任务：当前 PCI 已是 $PCI_1，无需切换"
+        persist_log "每小时任务：当前 PCI 已是 $PCI_1，无需切换"
+        LAST_TIMED_SWITCH_HOUR="$current_hour"
+        return
+    fi
+
+    log "每小时任务触发：尝试切换到 $PCI_1 (当前 PCI=$current_pci)"
+    persist_log "每小时任务触发：尝试切换到 $PCI_1 (当前 PCI=$current_pci)"
+
+    if lock_cell "$token" "$PCI_1"; then
+        if wait_for_lock "$token" "$PCI_1"; then
+            reset_fail_count
+            log "每小时切换成功：已锁定到 $PCI_1"
+            persist_log "每小时切换成功：已锁定到 $PCI_1"
+            LAST_TIMED_SWITCH_HOUR="$current_hour"
+            return
+        else
+            handle_lock_failure "$token"
+        fi
+    else
+        handle_lock_failure "$token"
+    fi
+
+    # 备选方案
+    log "每小时切换到 $PCI_1 失败，尝试切换到 $PCI_2"
+    persist_log "每小时切换到 $PCI_1 失败，尝试切换到 $PCI_2"
+    if lock_cell "$token" "$PCI_2"; then
+        if wait_for_lock "$token" "$PCI_2"; then
+            reset_fail_count
+            log "每小时切换到 $PCI_2 成功"
+            persist_log "每小时切换到 $PCI_2 成功"
+        else
+            handle_lock_failure "$token"
+        fi
+    else
+        handle_lock_failure "$token"
+    fi
+
+    LAST_TIMED_SWITCH_HOUR="$current_hour"
+}
+
+monitor() {
+    log "小区监控服务启动"
+    persist_log "=== 小区监控服务启动 ==="
+    # ★ QModem 兼容：解析 qmodem 配置段 / AT 串口 / 数据网卡，并检查锁定策略冲突
+    if [ "$QMODEM_COMPAT" = "1" ]; then
+        qmodem_resolve >/dev/null 2>&1
+        log "[兼容] qmodem 解析: section=${QMODEM_SECTION:-未找到} at_port=$AT_PORT iface=$MAIN_WAN_IFACE"
+        persist_log "[兼容] qmodem 解析: section=${QMODEM_SECTION:-未找到} at_port=$AT_PORT iface=$MAIN_WAN_IFACE"
+        qmodem_lockcell_conflict_notice
+    fi
+    # ★ 主用网关由系统自取（DHCP 下发，随运营商重拨变化）：启动时先解析一次并记日志
+    log "[WAN] 主用网关: $(main_wan_gw)（iface=$MAIN_WAN_IFACE, netifd=$(main_wan_netifd)）"
+    # 同步真实 WAN 出口状态（脚本重启后不丢状态）
+    [ "$MOD_WAN_FAILOVER" = "1" ] && wan_sync_mode
+    # ★ 模块开关汇总（启动时记一次，便于事后定位"为什么没动作"）
+    log "[模块] 信号采集=$MOD_SIGNAL_MONITOR PCI切换=$MOD_PCI_SWITCH 扫描择优=$MOD_PCI_SCAN 备线=$MOD_WAN_FAILOVER 重拨=$MOD_QMODEM_REDIAL"
+    persist_log "[模块] 信号采集=$MOD_SIGNAL_MONITOR PCI切换=$MOD_PCI_SWITCH 扫描=$MOD_PCI_SCAN 备线=$MOD_WAN_FAILOVER 重拨=$MOD_QMODEM_REDIAL"
+    [ "$MOD_PCI_SCAN" = "1" ] && log "[模块] 扫描择优参数: scope=$SCAN_SCOPE 扫描${SCAN_MEAS_TIMES}次/间隔${SCAN_MEAS_GAP}s 同频段=${SCAN_SAME_BAND_ONLY} 门限=${SCAN_MIN_RSRP}dBm 增益门槛=${SCAN_BEST_MARGIN}dB"
+
+    while true; do
+        # ---- WAN 故障转移健康检查（独立于小区逻辑，内部按节拍限流）----
+        [ "$MOD_WAN_FAILOVER" = "1" ] && wan_health_check
+        # ---- ★ 备线模式下主用链路独立自愈（2026-09-22 新增）----
+        #   填补盲区：备线激活后 check_connectivity 因走备线而恒为通 →
+        #   handle_data_down 永不被调用 → 主用坏了没人修。此处按 MAIN_HEAL_INTERVAL 节拍修复。
+        main_wan_selfheal
+        # ---- ★ IPv6 自愈（2026-09-22 新增）----
+        #   usb0 的 disable_ipv6 被置 1 时连 link-local 都没了（odhcp6c LLA socket 错误、
+        #   1_1_4v6 长期 pending）；唯一有效手段是写回 disable_ipv6=0
+        v6_health_check
+        # ---- ★ 兼容：静默期结束后主用仍不通 → 先请 qmodem 重拨（模块化：可关）----
+        [ "$MOD_QMODEM_REDIAL" = "1" ] && qmodem_recover_if_needed
+
+        # AT 为主时懒登录：不预先 fork curl，read_signal/lock_cell 内部按需登录
+        if [ "$SIGNAL_SOURCE" = "AT" ] && [ "$LOCK_SOURCE" = "AT" ]; then
+            TOKEN=""
+        else
+            TOKEN=$(login)
+            if [ -z "$TOKEN" ]; then
+                if [ "$AT_ENABLE" != "1" ]; then
+                    sleep "$CHECK_INTERVAL"
+                    continue
+                fi
+                log "HTTP 登录失败，本轮改用 AT 通道"
+            fi
+        fi
+        # ---- 定时任务（模块化：MOD_PCI_SWITCH=0 时跳过）----
+        [ "$MOD_PCI_SWITCH" = "1" ] && timed_switch_to_209 "$TOKEN"
+
+        # ---- 模块1：信号采集 ----
+        #   MOD_SIGNAL_MONITOR=0 → 不采集、不判定、不写日志，仅保留 WAN 健康检查与备线能力
+        #   （此时 rc 固定为 0，等价于"信号层无意见"，由下面的数据连通性复核独立兜底）
+        if [ "$MOD_SIGNAL_MONITOR" = "1" ]; then
+            check_network "$TOKEN"
+            rc=$?
+        else
+            rc=0
+            log "[模块] 信号采集已禁用（MOD_SIGNAL_MONITOR=0），跳过信号判定"
+        fi
+
+        # ---- ★ 掉线判定：取数彻底失败 + 在线探测也失败 → 进入等待恢复模式 ----
+        # 仅当"两通道均取数失败"时才做在线探测（正常路径零额外开销）
+        if [ "$rc" -eq 2 ] && [ "$INVALID_REASON" = "HTTP/AT 两通道均取数失败" ]; then
+            if ! module_online; then
+                ONLINE_OK_STREAK=0
+                if [ "$MODULE_ONLINE" = "1" ]; then
+                    MODULE_ONLINE=0
+                    log "★ 检测到模组掉线（串口无响应/不存在）→ 进入等待恢复模式，${OFFLINE_WAIT_INTERVAL}s 后重试"
+                    persist_log "★ 检测到模组掉线 → 进入等待恢复模式"
+                fi
+                # ★ 掉线时立即做 WAN 切换判定（不等 60s 节拍）
+                #   AT 通道与数据链路彼此独立：AT 挂了不等于网断了，故仍以连通性为准
+                #   ★ QModem 兼容：静默期内（刚锁定/解锁，qmodem 正在重拨）不做此判定
+                if [ "$MOD_WAN_FAILOVER" = "1" ] && [ "$WAN_MODE" = "main" ] && ! qmodem_in_quiet; then
+                    LAST_WAN_CHECK=$(date +%s)
+                    if check_connectivity; then
+                        log "模组掉线但公网仍通（AT 与数据通道独立）→ 不切换 WAN"
+                    elif [ $((LAST_WAN_CHECK - LAST_WAN_SWITCH)) -ge "$WAN_FAILOVER_COOLDOWN" ]; then
+                        log "模组掉线且公网不通 → 立即切换 WAN 到备线"
+                        if wan_to_backup; then
+                            LAST_WAN_SWITCH=$(date +%s)
+                        fi
+                        NET_FAIL_COUNT=0
+                    fi
+                fi
+                sleep "$OFFLINE_WAIT_INTERVAL"
+                continue
+            fi
+        elif [ "$MODULE_ONLINE" = "0" ]; then
+            # 能取到数了 → 统计稳定恢复
+            ONLINE_OK_STREAK=$((ONLINE_OK_STREAK + 1))
+            if [ "$ONLINE_OK_STREAK" -ge "$OFFLINE_RECOVER_STABLE" ]; then
+                MODULE_ONLINE=1
+                ONLINE_OK_STREAK=0
+                INVALID_COUNT=0
+                SENTINEL_COUNT=0
+                # ★ 模组恢复且取数正常 → 视为本轮故障结束，重置分层决策计数
+                MODULE_RECOVER_COUNT=0
+                SCAN_ATTEMPT_COUNT=0
+                log "★ 模组已恢复（连续 ${OFFLINE_RECOVER_STABLE} 次正常取数）→ 回归正常轮询"
+                persist_log "★ 模组已恢复 → 回归正常轮询"
+            fi
+        fi
+
+        # ---- 哨兵值（模组测量无效）：累计 N 次后做连通性双证据判定 ----
+        # 模组测量失败时会持续吐哨兵值，此时无法从 RSRP 判断信号好坏，
+        # 必须借助「公网是否还能通」来区分：能通=模组问题，不通=真的弱信号/断网
+        if [ "$rc" -eq 3 ]; then
+            SENTINEL_COUNT=$((SENTINEL_COUNT + 1))
+            log "哨兵值(${INVALID_REASON:-未知})，累计 $SENTINEL_COUNT/$SENTINEL_CHECK_N"
+            persist_log "哨兵值(${INVALID_REASON:-未知})，累计 $SENTINEL_COUNT/$SENTINEL_CHECK_N"
+            if [ "$SENTINEL_COUNT" -ge "$SENTINEL_CHECK_N" ]; then
+                log "连续 ${SENTINEL_CHECK_N} 次哨兵值 → 测试网络连通性以定性"
+                persist_log "连续 ${SENTINEL_CHECK_N} 次哨兵值 → 测试网络连通性以定性"
+                if check_connectivity; then
+                    CONN_FAIL_COUNT=0
+                    log "网络仍连通 → 仅模组测量无效，不切换，继续观察"
+                    persist_log "网络仍连通 → 仅模组测量无效，不切换"
+                else
+                    CONN_FAIL_COUNT=$((CONN_FAIL_COUNT + 1))
+                    log "网络不通 → 判定弱信号/断网 → 进入分层决策"
+                    persist_log "网络不通 → 判定弱信号/断网 → 分层决策"
+                    # ⚠ 此处**不**清零 MODULE_RECOVER_COUNT：清零只能在「数据确认恢复」时做，
+                    #   否则计数上限失效 → 层4 备线永远不会触发
+                    handle_data_down "$TOKEN"
+                fi
+                SENTINEL_COUNT=0
+            fi
+            sleep "$CHECK_INTERVAL"
+            continue
+        fi
+
+        # ---- 数据不可用（取数失败/字段异常）：只重试，绝不据此切换 ----
+        if [ "$rc" -eq 2 ]; then
+            INVALID_COUNT=$((INVALID_COUNT + 1))
+            log "数据不可用(${INVALID_REASON:-未知})，累计 $INVALID_COUNT/$INVALID_MAX_RETRY"
+            if [ "$INVALID_COUNT" -ge "$INVALID_MAX_RETRY" ]; then
+                log "连续 ${INVALID_MAX_RETRY} 次取不到有效数据，判定失联 → 进入分层决策"
+                persist_log "连续 ${INVALID_MAX_RETRY} 次取不到有效数据，判定失联 → 分层决策"
+                # ⚠ 不清零 MODULE_RECOVER_COUNT（见哨兵值路径注释）
+                handle_data_down "$TOKEN"
+                INVALID_COUNT=0
+            fi
+            sleep "$CHECK_INTERVAL"
+            continue
+        fi
+
+        INVALID_COUNT=0
+        SENTINEL_COUNT=0
+
+        # ===================== ★ rc=0（信号可读）时的数据连通性复核（2026-09-22 新增）=====================
+        # 背景：check_network 返回 0 的判据是「能读到有效 RSRP」，**不代表数据能通**。
+        #   实测：锁死在无业务的小区（如 PCI 235 无信号）时，模组仍会报出该 PCI 的 RSRP，
+        #   于是 rc=0 → 脚本以为一切正常，而实际数据不通，且永远不会尝试切走。
+        # 对策：按 CONN_RECHECK_INTERVAL 节拍做数据连通性复核；不通则走分层决策。
+        #   注意：仅在「主用模式」下复核（备线模式下由 main_wan_selfheal 负责修复主用）。
+        if [ "$WAN_MODE" = "main" ] && ! qmodem_in_quiet; then
+            _now=$(date +%s)
+            if [ $((_now - LAST_CONN_RECHECK)) -ge "$CONN_RECHECK_INTERVAL" ]; then
+                LAST_CONN_RECHECK=$_now
+                # ★ 双判据：公网连通性 + 主用链路自身健康（tether/PDP）
+                #   仅看公网会漏掉「模组链路已坏但此刻还能蹭到别的出口」的情形
+                if ! check_connectivity 1 || ! modem_tether_up; then
+                    log "★ 信号可读（PCI=$CURRENT_PCI RSRP=${CURRENT_RSRP:-?}）但数据/链路不通 → 进入分层决策"
+                    persist_log "★ 信号可读但数据不通（PCI=$CURRENT_PCI）→ 分层决策"
+                    # ⚠ 不清零 MODULE_RECOVER_COUNT：留到 else 分支（数据恢复）再清
+                    handle_data_down "$TOKEN"
+                else
+                    # 数据恢复正常 → 清零恢复计数，允许下次故障重新从层1 开始尝试
+                    #   ⚠ 但**不**清零 LAST_PCI_SWITCH / LAST_SCAN_TIME：冷却必须跨"恢复"保留，
+                    #     否则链路抖动（通 30s → 断 30s）会导致 PCI 反复来回切换
+                    MODULE_RECOVER_COUNT=0
+                    SCAN_ATTEMPT_COUNT=0
+                fi
+            fi
+        fi
+
+        # ---- 真实弱信号：等待 RECONFIRM_INTERVAL 后二次确认，避免瞬时抖动误切换 ----
+        if [ "$rc" -eq 1 ]; then
+            log "首次检测到弱信号，${RECONFIRM_INTERVAL} 秒后二次确认..."
+            persist_log "首次检测到弱信号，${RECONFIRM_INTERVAL} 秒后二次确认..."
+            sleep "$RECONFIRM_INTERVAL"
+
+            # 二次确认：AT 为主时无需预先登录（read_signal/lock_cell 内部懒登录）
+            if [ "$SIGNAL_SOURCE" != "AT" ]; then
+                TOKEN=$(login)
+            fi
+            if [ -z "$TOKEN" ] && [ "$AT_ENABLE" != "1" ] && [ "$HTTP_ENABLE" != "1" ]; then
+                log "二次确认前无可用通道，跳过本轮切换"
+                persist_log "二次确认前无可用通道，跳过本轮切换"
+                sleep "$CHECK_INTERVAL"
+                continue
+            fi
+
+            check_network "$TOKEN"
+            rc2=$?
+            if [ "$rc2" -eq 1 ]; then
+                WEAK_PCI="$CURRENT_PCI"
+                log "二次确认仍为弱信号，执行切换"
+                persist_log "二次确认仍为弱信号，执行切换"
+                if do_switch "$TOKEN"; then
+                    # 可选回切：SWITCH_BACK_DELAY>0 时才启用（默认 0 = 禁用）
+                    # PCI_1 弱 → 已切到 PCI_2；若启用则间隔 N 秒再尝试切回 PCI_1
+                    if [ "${SWITCH_BACK_DELAY:-0}" -gt 0 ] 2>/dev/null \
+                       && [ "$WEAK_PCI" = "$PCI_1" ] && [ "$CURRENT_PCI" != "$PCI_1" ]; then
+                        log "PCI $PCI_1 弱信号 → 已切到 $CURRENT_PCI，${SWITCH_BACK_DELAY} 秒后尝试切回 $PCI_1"
+                        persist_log "PCI $PCI_1 弱信号 → 已切到 $CURRENT_PCI，${SWITCH_BACK_DELAY} 秒后尝试切回 $PCI_1"
+                        sleep "$SWITCH_BACK_DELAY"
+                        do_switch "$TOKEN"
+                    fi
+                fi
+            elif [ "$rc2" -eq 2 ]; then
+                log "二次确认数据不可用，取消切换"
+                persist_log "二次确认数据不可用，取消切换"
+            else
+                log "二次确认信号已恢复，取消切换"
+                persist_log "二次确认信号已恢复，取消切换"
+            fi
+        fi
+
+        sleep "$CHECK_INTERVAL"
+    done
+}
+
+# ===================== OpenWrt 标准接口 =====================
+start() {
+    if [ -f "$PID_FILE" ] && kill -0 $(cat "$PID_FILE") 2>/dev/null; then
+        echo "服务已在运行 (PID: $(cat $PID_FILE))"
+        return 1
+    fi
+    echo "启动小区监控服务..."
+    # ★ 必须重定向后台进程的 stdout/stderr：
+    # 否则 monitor 会继承父进程的 stdout，导致调用方（如 `start | sed ...`）
+    # 的管道永远等不到 EOF 而挂起。日志由 log()/persist_log() 自行写入文件。
+    ( monitor ) >/dev/null 2>&1 &
+    echo $! > "$PID_FILE"
+    echo "服务已启动，PID: $(cat $PID_FILE)"
+}
+
+stop() {
+    if [ ! -f "$PID_FILE" ]; then
+        echo "未找到 PID 文件，服务可能未运行"
+        return 1
+    fi
+    local pid=$(cat "$PID_FILE")
+    if kill -0 "$pid" 2>/dev/null; then
+        echo "停止小区监控服务 (PID: $pid)..."
+        kill "$pid"
+        rm -f "$PID_FILE"
+        echo "服务已停止"
+    else
+        echo "进程 $pid 不存在，清理 PID 文件"
+        rm -f "$PID_FILE"
+    fi
+}
+
+restart() {
+    stop
+    sleep 1
+    start
+}

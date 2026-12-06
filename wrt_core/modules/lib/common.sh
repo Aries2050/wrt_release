@@ -7,7 +7,8 @@ is_vikingyfy_owrt_build() {
 
 read_ini_by_key() {
     local key=$1
-    awk -F"=" -v key="$key" '$1 == key {print $2}' "$INI_FILE"
+    # ⭐ 本地定制：兼容 CRLF 的 INI（Windows 下编辑过的设备 INI 会带 \r）
+    awk -F"=" -v key="$key" '$1 == key {gsub(/\r/,"",$2); print $2}' "$INI_FILE"
 }
 
 get_repo_root() {
