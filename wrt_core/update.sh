@@ -27,7 +27,8 @@ fi
 FEEDS_CONF="feeds.conf.default"
 GOLANG_REPO="https://github.com/sbwml/packages_lang_golang"
 GOLANG_BRANCH="27.x"
-THEME_SET="vantage"
+# ⭐ 本地定制：默认主题使用官方 Argon（上游为 vantage）
+THEME_SET="argon"
 # ⭐ 本地定制：LAN 默认地址
 LAN_ADDR="192.168.199.1"
 
@@ -143,7 +144,8 @@ stage_pre_install_source_fixes() {
     # update_dockerman
     set_nginx_default_config
     update_uwsgi_limit_as
-    update_vantage
+    # ⭐ 本地定制：默认主题官方 Argon（上游调用 update_vantage）
+    update_argon
     update_nginx_ubus_module
     check_default_settings
     install_opkg_distfeeds

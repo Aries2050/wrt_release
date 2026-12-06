@@ -44,5 +44,6 @@ update_feeds() {
 install_feeds() {
     network_retry ./scripts/feeds update -i
     ./scripts/feeds install -a -f
-    ./scripts/feeds install -f luci-theme-vantage luci-app-vantage
+    # ⭐ 本地定制：默认主题使用官方 Argon（替代上游 Vantage）
+    ./scripts/feeds install -f luci-theme-argon
 }

@@ -82,8 +82,7 @@ update_menu_location() {
 }
 
 update_vantage() {
-    local repo_url="https://github.com/anothaDev/luci-theme-vantage.git"
-    local dst_theme_path="$BUILD_DIR/feeds/luci/themes/luci-theme-vantage"
+    local repo_url="https://github.com/anothaDev/luci-theme-vantage.git"    local dst_theme_path="$BUILD_DIR/feeds/luci/themes/luci-theme-vantage"
     local dst_app_path="$BUILD_DIR/feeds/luci/applications/luci-app-vantage"
     local tmp_dir
     local commit_hash
@@ -134,4 +133,46 @@ update_vantage() {
     fi
 
     echo "Vantage 主题和 dashboard 更新完成"
+}
+
+update_argon() {
+    # ⭐ 本地定制：默认主题使用官方 Argon（jerrykuku/luci-theme-argon），替代上游 Vantage。
+    # 官方版 Makefile 已声明 +ucode-mod-math（旧 ZqinKing fork 漏声明导致 header.ut 报 500），
+    # 自带 uci-defaults/30_luci-theme-argon 注册 luci.themes.Argon 与 mediaurlbase，
+    # 因此不需要 Vantage 那套迁移补丁。
+    local repo_url="https://github.com/jerrykuku/luci-theme-argon.git"
+    local dst_theme_path="$BUILD_DIR/feeds/luci/themes/luci-theme-argon"
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+
+    echo "正在更新 Argon 主题..."
+
+    if ! git_retry clone --depth 1 "$repo_url" "$tmp_dir"; then
+        echo "错误：从 $repo_url 克隆 Argon 主题仓库失败" >&2
+        rm -rf "$tmp_dir"
+        exit 1
+    fi
+
+    if [ ! -f "$tmp_dir/Makefile" ] || [ ! -d "$tmp_dir/htdocs/luci-static/argon" ]; then
+        echo "错误：Argon 仓库缺少预期的 Makefile 或 htdocs/luci-static/argon 目录" >&2
+        rm -rf "$tmp_dir"
+        exit 1
+    fi
+
+    echo "Argon 最新提交: $(git -C "$tmp_dir" rev-parse HEAD)"
+
+    # 只保留 Argon：清掉 feeds 里其它主题，避免 luci 集合依赖落到别的主题包
+    if [ -d "$BUILD_DIR/feeds/luci/themes" ]; then
+        find "$BUILD_DIR/feeds/luci/themes" -mindepth 1 -maxdepth 1 ! -name "luci-theme-argon" -exec rm -rf -- {} +
+    fi
+    if [ -d "$BUILD_DIR/package/feeds/luci" ]; then
+        find "$BUILD_DIR/package/feeds/luci" -mindepth 1 -maxdepth 1 -name "luci-theme-*" ! -name "luci-theme-argon" -exec rm -rf -- {} +
+    fi
+
+    rm -rf "$dst_theme_path"
+    mkdir -p "$BUILD_DIR/feeds/luci/themes"
+    rm -rf "$tmp_dir/.git"
+    mv "$tmp_dir" "$dst_theme_path"
+
+    echo "Argon 主题更新完成"
 }
