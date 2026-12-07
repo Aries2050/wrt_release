@@ -226,10 +226,20 @@ fix_oaf_appfilter_acl_conflict() {
     local package_dir="$1"
     local makefile_path="$package_dir/Makefile"
 
-    if [ -f "$makefile_path" ] && grep -q "luci-app-oaf.json" "$makefile_path"; then
-        sed -i '/luci-app\.oaf\.json/d' "$makefile_path"
+    # ⭐ 修复（2026-12-07）：原 sed 用 /luci-app\.oaf\.json/d，`\.` 匹配的是字面“点”，
+    # 而实际文件名是连字符 luci-app-oaf.json → 匹配不到、Makefile 里的 INSTALL_DATA 行
+    # 保留下来，但下面的 rm 已把文件删掉 → 编译期 install: cannot stat 失败。
+    # 这里按真实文件名（连字符）精确删除该安装行，幂等。
+    if [ -f "$makefile_path" ] && grep -q 'luci-app-oaf\.json' "$makefile_path"; then
+        sed -i '/luci-app-oaf\.json/d' "$makefile_path"
+        echo "已处理 luci-app-oaf 与 appfilter 的 ACL 文件冲突（移除 appfilter Makefile 侧的 luci-app-oaf.json 安装行）。"
+    fi
+
+    # 源文件保留与否都不再影响构建：Makefile 已不再引用它。
+    # 仍删除以免若日后 Makefile 恢复引用时重新引入重复属主冲突。
+    if [ -f "$package_dir/files/luci-app-oaf.json" ]; then
         rm -f "$package_dir/files/luci-app-oaf.json"
-        echo "已处理 luci-app-oaf 与 appfilter 的 ACL 文件冲突（移除 appfilter 侧的 luci-app-oaf.json）。"
+        echo "已移除 appfilter 源目录中的 luci-app-oaf.json（ACL 归 luci-app-oaf 负责）。"
     fi
     return 0
 }
