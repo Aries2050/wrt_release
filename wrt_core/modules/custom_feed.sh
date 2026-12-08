@@ -87,7 +87,8 @@ install_custom_feed() {
         luci-app-ddns-go taskd luci-lib-xterm luci-lib-taskd luci-app-cloudflarespeedtest netdata luci-app-netdata \
         lucky luci-app-lucky luci-app-openclash luci-app-amlogic \
         oaf open-app-filter luci-app-oaf easytier luci-app-easytier \
-        msd_lite luci-app-msd_lite cups luci-app-cupsd
+        msd_lite luci-app-msd_lite cups luci-app-cupsd \
+        tailscale luci-app-tailscale
     )
     local required_feed_dirs=(
         cups tcping v2ray-geodata luci-lib-taskd luci-app-openclash
@@ -183,6 +184,14 @@ install_custom_feed() {
         rm -rf "$custom_feed_dir"
         return 1
     fi
+    # ⭐ 本地定制：luci-app-tailscale 与 tailscale 二进制包文件冲突处理（APK 严格 ownership 检查）
+    if [ -d "$custom_feed_dir/luci-app-tailscale" ]; then
+        if ! fix_luci_app_tailscale_conflict "$custom_feed_dir/luci-app-tailscale"; then
+            rm -rf "$custom_feed_dir"
+            return 1
+        fi
+    fi
+
     # ⭐ 本地定制：luci-app-oaf 与 appfilter 二进制包 ACL 文件冲突处理（APK 严格 ownership 检查）
     if [ -d "$custom_feed_dir/open-app-filter" ]; then
         if ! fix_oaf_appfilter_acl_conflict "$custom_feed_dir/open-app-filter"; then
@@ -222,6 +231,33 @@ collect_missing_directories() {
 # ═══════════════════════════════════════════════════════════
 # ⭐ 本地定制：APK 严格 ownership 下的包文件冲突处理
 # ═══════════════════════════════════════════════════════════
+fix_luci_app_tailscale_conflict() {
+    # kenzok8/small-package 的 luci-app-tailscale 自带 /etc/init.d/tailscale 与
+    # /etc/config/tailscale，与同源 tailscale 二进制包（同样安装这两路径）在
+    # apk/opkg 的严格 ownership 检查下冲突。移除界面侧的静态文件，改为
+    # uci-defaults 首次开机幂等补字段。
+    local package_dir="$1"
+    local uci_defaults_path="$package_dir/root/etc/uci-defaults/40_luci-tailscale"
+
+    rm -f "$package_dir/root/etc/config/tailscale"
+    rm -f "$package_dir/root/etc/init.d/tailscale"
+
+    if [ -f "$uci_defaults_path" ]; then
+        grep -q "tailscale.settings.enabled" "$uci_defaults_path" && return 0
+        sed -i '/^exit 0$/i\
+# ⭐ 本地定制：补充二进制包 config 缺失的 luci-app 界面/hotplug 依赖字段（幂等）\
+if ! uci -q get tailscale.settings.enabled >/dev/null 2>&1; then\
+    uci -q set tailscale.settings.enabled=0\
+    uci -q set tailscale.settings.config_path=/etc/tailscale\
+    uci -q set tailscale.settings.accept_dns=1\
+    uci -q commit tailscale\
+fi\
+' "$uci_defaults_path"
+        echo "已处理 luci-app-tailscale 与 tailscale 二进制包的文件冲突（移除静态 config/init，uci-defaults 幂等补充字段）。"
+    fi
+    return 0
+}
+
 fix_oaf_appfilter_acl_conflict() {
     local package_dir="$1"
     local makefile_path="$package_dir/Makefile"
